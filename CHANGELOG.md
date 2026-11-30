@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.2.3] - 2026-11-30
+
+### Fixed
+
+- **Storage, Replication, and Cursor I/O (`xitdb/core.odin`, `xitdb/cursor.odin`, `xitdb/compact_replicate.odin`, `xitdb/database.odin`):**
+  - Zero-filled sparse gaps between disk EOF and `memory_pos` in `Core_Buffered_File` instead of exposing stale buffer data.
+  - Read inline `Short_Bytes` directly in `Cursor_Reader` without requiring `slot_ptr.position`.
+  - Checked `start + length` overflow and enforced minimum root trailer size in replication and `database_read_root_trailer`, and passed explicit `file_size` to `database_write_root_header`.
+- **B-Tree, Sorted Map, and HAMT Validation & Overflow (`xitdb/btree.odin`, `xitdb/collections.odin`, `xitdb/compact_replicate.odin`, `xitdb/hamt.odin`, `xitdb/types.odin`):**
+  - Left `right.separators[0]` empty when splitting a `Sorted_Map` branch node.
+  - Rejected empty (`.Branch` with `num == 0`) B-Tree and `Sorted_Map` nodes in the compactor.
+  - Validated `Sorted_Map` / `Sorted_Set` tags in `sorted_map_rank_by_bytes`.
+  - Widened HAMT `key_offset` to `u16` in `read_map_slot`, `remove_map_slot`, and `hamt_nibble` (aligned with upstream `xitdb-zig` `88c63db`).
+
 ## [2.2.2] - 2026-11-26
 
 ### Fixed
