@@ -439,7 +439,8 @@ database_read_root_slot :: proc(db: ^Database) -> (res: Slot, err: Error) {
 }
 
 database_read_root_trailer :: proc(db: ^Database, end: i64) -> (res: Root_Trailer, err: Error) {
-	if end < ROOT_TRAILER_LENGTH {
+	minimum_size := database_file_size_start(db.header.version) + 8 + ROOT_TRAILER_LENGTH
+	if end < minimum_size {
 		return {}, .Invalid_Database
 	}
 	trailer_pos := end - ROOT_TRAILER_LENGTH
@@ -459,11 +460,10 @@ database_commit_root :: proc(db: ^Database, root: Slot, commit_id: u64) -> Error
 	trailer := root_trailer_to_bytes(new_root_trailer(db.header.file_id, trailer_pos, root, commit_id))
 	core_write_all(db.core, trailer[:]) or_return
 	core_sync(db.core) or_return
-	return database_write_root_header(db)
+	return database_write_root_header(db, trailer_pos + ROOT_TRAILER_LENGTH)
 }
 
-database_write_root_header :: proc(db: ^Database) -> Error {
-	file_size := core_length(db.core) or_return
+database_write_root_header :: proc(db: ^Database, file_size: i64) -> Error {
 	core_seek_to(db.core, database_file_size_start(db.header.version)) or_return
 	core_write_i64(db.core, file_size) or_return
 	return core_flush(db.core)
