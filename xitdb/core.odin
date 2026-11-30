@@ -660,11 +660,22 @@ core_read :: proc(c: ^Core, p: []u8) -> (read_n: int, err: Error) {
 			return size, nil
 		}
 		os.seek(v.file.file, v.pos, .Start) or_return
-		max_size := len(p)
-		if buf_len > 0 && v.pos < v.memory_pos {
-			max_size = min(len(p), int(v.memory_pos - v.pos))
-		}
+		before_buffer := buf_len > 0 && v.pos < v.memory_pos
+		max_size := int(min(i64(len(p)), v.memory_pos - v.pos)) if before_buffer else len(p)
 		n, r_err := os.read(v.file.file, p[:max_size])
+		if before_buffer && (r_err == nil || r_err == io.Error.EOF) {
+			if n == 0 && max_size > 0 {
+				// A sparse write can position the buffer past the file's end;
+				// the gap between disk EOF and memory_pos reads as zeroes.
+				mem.zero_slice(p[:max_size])
+				v.pos += i64(max_size)
+				return max_size, nil
+			}
+			if n > 0 && r_err == io.Error.EOF {
+				v.pos += i64(n)
+				return n, nil
+			}
+		}
 		v.pos += i64(n)
 		if r_err == io.Error.EOF {
 			return n, io.Error.EOF
@@ -749,11 +760,20 @@ core_read_at :: proc(c: ^Core, pos: i64, p: []u8) -> (read_n: int, err: Error) {
 				return size, nil
 			}
 		}
-		max_size := len(p)
-		if buf_len > 0 && pos < v.memory_pos {
-			max_size = min(len(p), int(v.memory_pos - pos))
-		}
+		before_buffer := buf_len > 0 && pos < v.memory_pos
+		max_size := int(min(i64(len(p)), v.memory_pos - pos)) if before_buffer else len(p)
 		n, r_err := os.read_at(v.file.file, p[:max_size], pos)
+		if before_buffer && (r_err == nil || r_err == io.Error.EOF) {
+			if n == 0 && max_size > 0 {
+				// A sparse write can position the buffer past the file's end;
+				// the gap between disk EOF and memory_pos reads as zeroes.
+				mem.zero_slice(p[:max_size])
+				return max_size, nil
+			}
+			if n > 0 && r_err == io.Error.EOF {
+				return n, nil
+			}
+		}
 		if r_err == io.Error.EOF {
 			return n, io.Error.EOF
 		}

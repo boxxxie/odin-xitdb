@@ -517,7 +517,7 @@ _compactor_remap_btree_node :: proc(c: ^_Compactor, node_offset: i64) -> (res: i
 	}
 	kind := BTree_Node_Kind(kind_int)
 	num := node_header[1]
-	if num > BTREE_SLOT_COUNT {
+	if num > BTREE_SLOT_COUNT || (kind == .Branch && num == 0) {
 		return 0, .Invalid_BTree_Node
 	}
 
@@ -634,7 +634,7 @@ _compactor_remap_sorted_map_node :: proc(c: ^_Compactor, node_offset: i64) -> (r
 	}
 	kind := BTree_Node_Kind(kind_int)
 	num := node_header[1]
-	if num > BTREE_SLOT_COUNT {
+	if num > BTREE_SLOT_COUNT || (kind == .Branch && num == 0) {
 		return 0, .Invalid_BTree_Node
 	}
 
@@ -1063,6 +1063,10 @@ database_apply_replicated :: proc(db: ^Database, start: i64, source_core: ^Core,
 	if start < 0 || length < 0 {
 		return .Invalid_Range
 	}
+	end, end_ok := _checked_add_i64(start, length)
+	if !end_ok {
+		return .Invalid_Range
+	}
 	buf: [4096]u8 = ---
 	position := start
 	if start == 0 {
@@ -1076,7 +1080,7 @@ database_apply_replicated :: proc(db: ^Database, start: i64, source_core: ^Core,
 		header_validate(header) or_return
 		header_validate_hasher(header, db.hasher) or_return
 		position = database_file_size_start(header.version) + 8
-		if length < position {
+		if length < position + ROOT_TRAILER_LENGTH {
 			return .Invalid_Range
 		}
 		core_set_length(db.core, 0) or_return
@@ -1099,7 +1103,7 @@ database_apply_replicated :: proc(db: ^Database, start: i64, source_core: ^Core,
 	}
 
 	core_seek_to(db.core, position) or_return
-	remaining := start + length - position
+	remaining := end - position
 	if remaining > 0 {
 		#partial switch &src in source_core {
 		case Core_Memory:
@@ -1122,9 +1126,9 @@ database_apply_replicated :: proc(db: ^Database, start: i64, source_core: ^Core,
 
 	if length > 0 {
 		// The bytes must end with a trailer. Update the root header to match it.
-		_ = database_read_root_trailer(db, start + length) or_return
+		_ = database_read_root_trailer(db, end) or_return
 		core_sync(db.core) or_return
-		database_write_root_header(db) or_return
+		database_write_root_header(db, end) or_return
 		core_sync(db.core) or_return
 	}
 	return nil
@@ -1136,6 +1140,10 @@ database_apply_replicated_bytes :: proc(db: ^Database, start: i64, data: []u8) -
 		return .Invalid_Range
 	}
 	length := i64(len(data))
+	end, end_ok := _checked_add_i64(start, length)
+	if !end_ok {
+		return .Invalid_Range
+	}
 	position := start
 	if start == 0 {
 		if length < ROOT_HEADER_START {
@@ -1147,7 +1155,7 @@ database_apply_replicated_bytes :: proc(db: ^Database, start: i64, data: []u8) -
 		header_validate(header) or_return
 		header_validate_hasher(header, db.hasher) or_return
 		position = database_file_size_start(header.version) + 8
-		if length < position {
+		if length < position + ROOT_TRAILER_LENGTH {
 			return .Invalid_Range
 		}
 		core_set_length(db.core, 0) or_return
@@ -1170,9 +1178,9 @@ database_apply_replicated_bytes :: proc(db: ^Database, start: i64, data: []u8) -
 	core_write_all(db.core, data[payload_offset:]) or_return
 
 	if length > 0 {
-		_ = database_read_root_trailer(db, start + length) or_return
+		_ = database_read_root_trailer(db, end) or_return
 		core_sync(db.core) or_return
-		database_write_root_header(db) or_return
+		database_write_root_header(db, end) or_return
 		core_sync(db.core) or_return
 	}
 	return nil

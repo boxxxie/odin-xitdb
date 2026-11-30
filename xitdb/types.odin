@@ -7,7 +7,7 @@ import "core:io"
 import "core:os"
 
 // Package & protocol constants (wire-compatible with xitdb v1 and v2).
-PACKAGE_VERSION            :: "2.2.2"
+PACKAGE_VERSION            :: "2.2.3"
 VERSION                    :: u16(2)
 MAGIC_NUMBER               :: [3]u8{'x', 'i', 't'}
 BIT_COUNT                  :: 4
@@ -1005,7 +1005,7 @@ Writeable_Data :: union {
 }
 
 // Extract the 4-bit HAMT nibble at `key_offset` from big-endian `key_hash`.
-hamt_nibble :: #force_inline proc(key_hash: []u8, key_offset: u8) -> int {
+hamt_nibble :: #force_inline proc(key_hash: []u8, key_offset: u16) -> int {
 	hash_size := len(key_hash)
 	byte_idx := hash_size - 1 - int(key_offset >> 1)
 	shift := (key_offset & 1) << 2

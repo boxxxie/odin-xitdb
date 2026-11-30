@@ -493,6 +493,8 @@ Cursor_Reader :: struct {
 	size:              i64,
 	start_position:    i64,
 	relative_position: i64,
+	short_bytes:       [8]u8,
+	is_short_bytes:    bool,
 }
 
 cursor_reader :: proc(c: Read_Cursor) -> (res: Cursor_Reader, err: Error) {
@@ -529,16 +531,13 @@ cursor_reader :: proc(c: Read_Cursor) -> (res: Cursor_Reader, err: Error) {
 			}
 			value_size += 1
 		}
-		pos, ok := slot_ptr.position.?
-		if !ok {
-			return {}, .Expected_Slot_Position
-		}
-		start_position := pos + 1
 		return Cursor_Reader{
 			parent            = c,
 			size              = i64(value_size),
-			start_position    = start_position,
+			start_position    = 0,
 			relative_position = 0,
+			short_bytes       = buf,
+			is_short_bytes    = true,
 		}, nil
 	case:
 		return {}, .Unexpected_Tag
@@ -555,6 +554,12 @@ cursor_reader_read :: #force_inline proc(r: ^Cursor_Reader, p: []u8) -> (res: in
 	read_size := min(i64(len(p)), r.size - r.relative_position)
 	if read_size == 0 {
 		return 0, nil
+	}
+	if r.is_short_bytes {
+		start := int(r.relative_position)
+		copy(p[:read_size], r.short_bytes[start : start + int(read_size)])
+		r.relative_position += read_size
+		return int(read_size), nil
 	}
 	if src_slice, in_mem, slice_err := core_slice_at(r.parent.db.core, r.start_position + r.relative_position, int(read_size)); in_mem {
 		if slice_err != nil {
@@ -578,6 +583,12 @@ cursor_reader_read_fully :: #force_inline proc(r: ^Cursor_Reader, buf: []u8) -> 
 		return Xitdb_Error.Unexpected_EOF
 	}
 	if n == 0 {
+		return nil
+	}
+	if r.is_short_bytes {
+		start := int(r.relative_position)
+		copy(buf, r.short_bytes[start : start + int(n)])
+		r.relative_position += n
 		return nil
 	}
 	if src_slice, in_mem, slice_err := core_slice_at(r.parent.db.core, r.start_position + r.relative_position, int(n)); in_mem {
@@ -605,10 +616,19 @@ cursor_reader_read_all :: proc(r: ^Cursor_Reader, allocator := context.allocator
 	if r.size < r.relative_position {
 		return nil, .End_Of_Stream
 	}
-	remaining := r.size - r.relative_position
-	core_len := core_length(r.parent.db.core) or_return
-	if r.start_position < 0 || r.relative_position < 0 || r.start_position > core_len || r.relative_position > core_len - r.start_position || remaining > core_len - r.start_position - r.relative_position {
+	if r.relative_position < 0 {
 		return nil, Xitdb_Error.Unexpected_EOF
+	}
+	remaining := r.size - r.relative_position
+	if r.is_short_bytes {
+		if r.size > i64(len(r.short_bytes)) {
+			return nil, Xitdb_Error.Unexpected_EOF
+		}
+	} else {
+		core_len := core_length(r.parent.db.core) or_return
+		if r.start_position < 0 || r.start_position > core_len || r.relative_position > core_len - r.start_position || remaining > core_len - r.start_position - r.relative_position {
+			return nil, Xitdb_Error.Unexpected_EOF
+		}
 	}
 	buf := make([]u8, int(remaining), allocator)
 	err = cursor_reader_read_fully(r, buf)
