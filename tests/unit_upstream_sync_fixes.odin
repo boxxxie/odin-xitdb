@@ -65,6 +65,28 @@ unit_cursor_reader_short_bytes_without_position :: proc(t: ^testing.T) {
 }
 
 @(test)
+unit_sorted_map_rank_rejects_unexpected_tag :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+
+	core := xitdb.core_memory_init(context.allocator)
+	defer xitdb.core_destroy(&core)
+
+	db, err := xitdb.database_init(&core, xitdb.sha256_hasher())
+	testing.expect_value(t, err, nil)
+
+	rc := xitdb.Read_Cursor{
+		slot_ptr = xitdb.Slot_Pointer{
+			position = nil,
+			slot     = xitdb.Slot{value = 42, tag = .Int},
+		},
+		db = &db,
+	}
+	sm := xitdb.Read_Sorted_Map{cursor = rc}
+	_, rank_err := xitdb.sorted_map_rank(sm, "a")
+	testing.expect_value(t, rank_err, xitdb.Error(xitdb.Xitdb_Error.Unexpected_Tag))
+}
+
+@(test)
 unit_apply_replicated_validates_min_size_and_overflow :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
 
@@ -185,4 +207,119 @@ unit_buffered_file_sparse_gap_reads_zeroes :: proc(t: ^testing.T) {
 	}
 	testing.expect_value(t, straddle[14], u8(9))
 	testing.expect_value(t, straddle[15], u8(8))
+}
+
+@(test)
+unit_sorted_map_branch_split_leaves_right_separator_zero_empty :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+
+	core := xitdb.core_memory_init(context.allocator)
+	defer xitdb.core_destroy(&core)
+
+	db, err := xitdb.database_init(&core, xitdb.sha256_hasher())
+	testing.expect_value(t, err, nil)
+
+	root := xitdb.database_root_cursor(&db)
+	history, h_err := xitdb.write_array_list_init(root)
+	testing.expect_value(t, h_err, nil)
+
+	tx_run :: proc(cur: ^xitdb.Write_Cursor, _: rawptr) -> xitdb.Error {
+		sm := xitdb.write_sorted_map_init(cur^) or_return
+		for i in 0 ..< 300 {
+			k := fmt.tprintf("k%04d", i)
+			xitdb.sorted_map_put(&sm, k, xitdb.new_int(i64(i))) or_return
+		}
+		return nil
+	}
+	testing.expect_value(t, xitdb.array_list_append_context(&history, xitdb.Slot{}, tx_run, nil), nil)
+
+	moment, m_err := xitdb.array_list_get_cursor(xitdb.Read_Array_List{cursor = history.write_cursor.read_cursor}, -1)
+	testing.expect_value(t, m_err, nil)
+	mc, has_mc := moment.?
+	testing.expect(t, has_mc)
+
+	hb: [xitdb.BTREE_HEADER_LENGTH]u8
+	testing.expect_value(t, xitdb.core_read_exact_at(db.core, mc.slot_ptr.slot.value, hb[:]), nil)
+	header, bh_err := xitdb.btree_header_from_bytes(hb)
+	testing.expect_value(t, bh_err, nil)
+
+	// Walk all branch nodes and verify separators[0] is always empty (Slot{}).
+	stack: [64]i64
+	sp := 0
+	stack[sp] = header.root_ptr
+	sp += 1
+	branch_count := 0
+
+	for sp > 0 {
+		sp -= 1
+		node, n_err := xitdb.read_sorted_node(&db, stack[sp])
+		testing.expect_value(t, n_err, nil)
+		if node.kind == .Branch {
+			branch_count += 1
+			testing.expect_value(t, node.separators[0], xitdb.Slot{})
+			for i in 0 ..< int(node.num) {
+				if node.children[i].tag == .Index {
+					stack[sp] = node.children[i].value
+					sp += 1
+				}
+			}
+		}
+	}
+	// 300 keys with 16-way B+Tree must split at least one branch node (height >= 3, >= 3 branches).
+	testing.expect(t, branch_count >= 3)
+}
+
+@(test)
+unit_compactor_rejects_empty_btree_and_sorted_map_branch :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+
+	for is_sorted in ([]bool{false, true}) {
+		core := xitdb.core_memory_init(context.allocator)
+		defer xitdb.core_destroy(&core)
+
+		db, err := xitdb.database_init(&core, xitdb.sha256_hasher())
+		testing.expect_value(t, err, nil)
+
+		root := xitdb.database_root_cursor(&db)
+		history, h_err := xitdb.write_array_list_init(root)
+		testing.expect_value(t, h_err, nil)
+
+		tx_ctx :: struct {
+			sorted: bool,
+		}
+		tx_run :: proc(cur: ^xitdb.Write_Cursor, user_data: rawptr) -> xitdb.Error {
+			c := (^tx_ctx)(user_data)
+			if c.sorted {
+				sm := xitdb.write_sorted_map_init(cur^) or_return
+				xitdb.sorted_map_put(&sm, "a", xitdb.new_int(1)) or_return
+			} else {
+				ll := xitdb.write_linked_array_list_init(cur^) or_return
+				xitdb.linked_array_list_append(&ll, xitdb.new_int(1)) or_return
+			}
+			return nil
+		}
+		ctx := tx_ctx{sorted = is_sorted}
+		testing.expect_value(t, xitdb.array_list_append_context(&history, xitdb.Slot{}, tx_run, &ctx), nil)
+
+		moment, m_err := xitdb.array_list_get_cursor(xitdb.Read_Array_List{cursor = history.write_cursor.read_cursor}, -1)
+		testing.expect_value(t, m_err, nil)
+		mc, has_mc := moment.?
+		testing.expect(t, has_mc)
+
+		hb: [xitdb.BTREE_HEADER_LENGTH]u8
+		testing.expect_value(t, xitdb.core_read_exact_at(db.core, mc.slot_ptr.slot.value, hb[:]), nil)
+		header, bh_err := xitdb.btree_header_from_bytes(hb)
+		testing.expect_value(t, bh_err, nil)
+
+		// Corrupt the root node header in-place to .Branch with num == 0.
+		raw := xitdb.core_memory_bytes(&core)
+		raw[int(header.root_ptr)] = u8(xitdb.BTree_Node_Kind.Branch)
+		raw[int(header.root_ptr) + 1] = 0
+
+		target_core := xitdb.core_memory_init(context.allocator)
+		defer xitdb.core_destroy(&target_core)
+
+		_, compact_err := xitdb.database_compact(&db, &target_core)
+		testing.expect_value(t, compact_err, xitdb.Error(xitdb.Xitdb_Error.Invalid_BTree_Node))
+	}
 }

@@ -2185,7 +2185,7 @@ sorted_put :: proc(db: ^Database, node_ptr: i64, key: []u8, expected: i64, key_o
 		copy(left.counts[:left_n], counts[:left_n])
 		right := Sorted_Node{kind = .Branch, num = right_n}
 		copy(right.children[:right_n], children[left_n:total])
-		copy(right.separators[:right_n], separators[left_n:total])
+		copy(right.separators[1:right_n], separators[left_n + 1 : total])
 		copy(right.counts[:right_n], counts[left_n:total])
 		separator := separators[left_n]
 		left_ptr := sorted_write_node(db, left, f.node_ptr, frozen_at) or_return

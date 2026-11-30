@@ -16,7 +16,7 @@ read_map_slot :: proc(
 	db: ^Database,
 	index_pos: i64,
 	key_hash: []u8,
-	key_offset: u8,
+	key_offset: u16,
 	write_mode: Write_Mode,
 	target: Hash_Map_Get_Target,
 	frozen_at: i64,
@@ -167,7 +167,7 @@ read_map_slot :: proc(
 			case .Read_Write:
 				diff_offset := int(key_offset) + 1
 				for diff_offset < max_offset {
-					if hamt_nibble(kv_pair.hash, u8(diff_offset)) != hamt_nibble(key_hash, u8(diff_offset)) {
+					if hamt_nibble(kv_pair.hash, u16(diff_offset)) != hamt_nibble(key_hash, u16(diff_offset)) {
 						break
 					}
 					diff_offset += 1
@@ -181,7 +181,7 @@ read_map_slot :: proc(
 				cur_index_pos := first_index_pos
 
 				for off in int(key_offset) + 1 ..< diff_offset {
-					nib := hamt_nibble(key_hash, u8(off))
+					nib := hamt_nibble(key_hash, u16(off))
 					child_index_pos := cur_index_pos + INDEX_BLOCK_SIZE
 					mid_block: [INDEX_BLOCK_SIZE]u8
 					sb := slot_to_bytes(Slot{value = child_index_pos, tag = .Index})
@@ -190,8 +190,8 @@ read_map_slot :: proc(
 					cur_index_pos = child_index_pos
 				}
 
-				next_i := hamt_nibble(kv_pair.hash, u8(diff_offset))
-				new_i := hamt_nibble(key_hash, u8(diff_offset))
+				next_i := hamt_nibble(kv_pair.hash, u16(diff_offset))
+				new_i := hamt_nibble(key_hash, u16(diff_offset))
 				hash_pos := cur_index_pos + INDEX_BLOCK_SIZE
 				next_slot := Slot{value = hash_pos, tag = .KV_Pair}
 				key_slot_pos := hash_pos + i64(hash_size)
@@ -241,7 +241,7 @@ remove_map_slot :: proc(
 	db: ^Database,
 	index_pos: i64,
 	key_hash: []u8,
-	key_offset: u8,
+	key_offset: u16,
 	frozen_at: i64,
 ) -> (res: Slot, err: Error) {
 	if int(key_offset) >= (int(db.header.hash_size) * 8) / BIT_COUNT {

@@ -517,7 +517,7 @@ _compactor_remap_btree_node :: proc(c: ^_Compactor, node_offset: i64) -> (res: i
 	}
 	kind := BTree_Node_Kind(kind_int)
 	num := node_header[1]
-	if num > BTREE_SLOT_COUNT {
+	if num > BTREE_SLOT_COUNT || (kind == .Branch && num == 0) {
 		return 0, .Invalid_BTree_Node
 	}
 
@@ -634,7 +634,7 @@ _compactor_remap_sorted_map_node :: proc(c: ^_Compactor, node_offset: i64) -> (r
 	}
 	kind := BTree_Node_Kind(kind_int)
 	num := node_header[1]
-	if num > BTREE_SLOT_COUNT {
+	if num > BTREE_SLOT_COUNT || (kind == .Branch && num == 0) {
 		return 0, .Invalid_BTree_Node
 	}
 

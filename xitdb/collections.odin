@@ -797,8 +797,12 @@ sorted_map_get_index_kv_pair :: proc(m: Read_Sorted_Map, index: i64, allocator :
 
 sorted_map_rank_by_bytes :: proc(m: Read_Sorted_Map, key: []u8) -> (res: i64, err: Error) {
 	slot_ptr := cursor_resolved(m.cursor) or_return
-	if slot_ptr.slot.tag == .None {
+	#partial switch slot_ptr.slot.tag {
+	case .None:
 		return 0, nil
+	case .Sorted_Map, .Sorted_Set:
+	case:
+		return 0, .Unexpected_Tag
 	}
 	hb: [BTREE_HEADER_LENGTH]u8
 	core_read_exact_at(m.cursor.db.core, slot_ptr.slot.value, hb[:]) or_return
