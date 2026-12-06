@@ -1673,7 +1673,7 @@ marshal :: proc(cursor: ^Write_Cursor, v: any) -> Error {
 	ti := runtime.type_info_base(type_info_of(val.id))
 
 	#partial switch info in ti.variant {
-	case runtime.Type_Info_Integer:
+	case ^runtime.Type_Info_Integer:
 		if info.signed {
 			iv, ok := reflect.as_i64(val)
 			if !ok {
@@ -1687,28 +1687,28 @@ marshal :: proc(cursor: ^Write_Cursor, v: any) -> Error {
 		}
 		return cursor_write(cursor, uv)
 
-	case runtime.Type_Info_Float:
+	case ^runtime.Type_Info_Float:
 		fv, ok := reflect.as_f64(val)
 		if !ok {
 			return .Unexpected_Tag
 		}
 		return cursor_write(cursor, fv)
 
-	case runtime.Type_Info_Boolean:
+	case ^runtime.Type_Info_Boolean:
 		bv, ok := reflect.as_bool(val)
 		if !ok {
 			return .Unexpected_Tag
 		}
 		return cursor_write(cursor, u64(1 if bv else 0))
 
-	case runtime.Type_Info_String:
+	case ^runtime.Type_Info_String:
 		str, ok := reflect.as_string(val)
 		if !ok {
 			return .Unexpected_Tag
 		}
 		return cursor_write(cursor, str)
 
-	case runtime.Type_Info_Slice:
+	case ^runtime.Type_Info_Slice:
 		elem_base := runtime.type_info_base(info.elem)
 		if elem_base.id == u8 {
 			raw_slice := (^runtime.Raw_Slice)(val.data)
@@ -1728,7 +1728,7 @@ marshal :: proc(cursor: ^Write_Cursor, v: any) -> Error {
 		}
 		return nil
 
-	case runtime.Type_Info_Map:
+	case ^runtime.Type_Info_Map:
 		hm_col := write_hash_map_init(cursor^) or_return
 		it: int
 		for k_any, v_any in reflect.iterate_map(val, &it) {
@@ -1741,7 +1741,7 @@ marshal :: proc(cursor: ^Write_Cursor, v: any) -> Error {
 		}
 		return nil
 
-	case runtime.Type_Info_Struct:
+	case ^runtime.Type_Info_Struct:
 		hm_col := write_hash_map_init(cursor^) or_return
 		fields := reflect.struct_fields_zipped(val.id)
 		for field in fields {
@@ -1768,7 +1768,7 @@ _marshal_struct_field :: proc(hm_col: ^Write_Hash_Map, spec: _Field_Tag_Spec, fv
 
 	ti := runtime.type_info_base(type_info_of(fval.id))
 	#partial switch _ in ti.variant {
-	case runtime.Type_Info_Slice:
+	case ^runtime.Type_Info_Slice:
 		length := reflect.length(fval)
 		switch spec.col_prefix {
 		case '[':
@@ -1803,7 +1803,7 @@ _marshal_struct_field :: proc(hm_col: ^Write_Hash_Map, spec: _Field_Tag_Spec, fv
 			return nil
 		}
 
-	case runtime.Type_Info_Map:
+	case ^runtime.Type_Info_Map:
 		switch spec.col_prefix {
 		case '$':
 			fcur := hash_map_put_cursor(hm_col, spec.name) or_return
@@ -1916,7 +1916,7 @@ _unmarshal_into_pooled :: proc(cursor: Read_Cursor, dst_ptr: any, pool: ^_Iter_P
 	ti := runtime.type_info_base(type_info_of(val.id))
 
 	#partial switch info in ti.variant {
-	case runtime.Type_Info_Integer:
+	case ^runtime.Type_Info_Integer:
 		slot := cursor_slot(cursor) or_return
 		if info.signed {
 			iv: i64
@@ -1943,7 +1943,7 @@ _unmarshal_into_pooled :: proc(cursor: Read_Cursor, dst_ptr: any, pool: ^_Iter_P
 		_assign_unsigned_int(val, uv)
 		return nil
 
-	case runtime.Type_Info_Float:
+	case ^runtime.Type_Info_Float:
 		fv := cursor_read_float(cursor) or_return
 		if ti.size == 8 {
 			(^f64)(val.data)^ = fv
@@ -1952,17 +1952,17 @@ _unmarshal_into_pooled :: proc(cursor: Read_Cursor, dst_ptr: any, pool: ^_Iter_P
 		}
 		return nil
 
-	case runtime.Type_Info_Boolean:
+	case ^runtime.Type_Info_Boolean:
 		uv := cursor_read_uint(cursor) or_return
 		(^bool)(val.data)^ = (uv != 0)
 		return nil
 
-	case runtime.Type_Info_String:
+	case ^runtime.Type_Info_String:
 		s := cursor_read_string(cursor, 0, allocator) or_return
 		(^string)(val.data)^ = s
 		return nil
 
-	case runtime.Type_Info_Slice:
+	case ^runtime.Type_Info_Slice:
 		elem_base := runtime.type_info_base(info.elem)
 		if elem_base.id == u8 {
 			b := cursor_read_bytes(cursor, 0, allocator) or_return
@@ -2016,7 +2016,7 @@ _unmarshal_into_pooled :: proc(cursor: Read_Cursor, dst_ptr: any, pool: ^_Iter_P
 		raw_slice.len = count
 		return nil
 
-	case runtime.Type_Info_Struct:
+	case ^runtime.Type_Info_Struct:
 		hm_col := read_hash_map_init(cursor) or_return
 		fields := reflect.struct_fields_zipped(val.id)
 		for field in fields {
