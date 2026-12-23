@@ -1519,6 +1519,14 @@ compare_key :: proc(db: ^Database, key_slot: Slot, target: []u8) -> (res: int, e
 					return bytes.compare(v.memory.buf[mem_off + 8 : mem_off + 8 + int(raw_len)], target), nil
 				}
 			}
+			if hdr, h_ok := _buffered_mmap_slice_at(&v, key_slot.value, 8); h_ok {
+				raw_len := i64(endian.unchecked_get_u64be(hdr))
+				if raw_len >= 0 && key_slot.value <= max(i64) - 8 {
+					if key_slice, k_ok := _buffered_mmap_slice_at(&v, key_slot.value + 8, raw_len); k_ok {
+						return bytes.compare(key_slice, target), nil
+					}
+				}
+			}
 		}
 		first_buf: [256]u8 = ---
 		first := core_read_short_at(db.core, key_slot.value, first_buf[:]) or_return

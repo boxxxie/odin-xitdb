@@ -34,8 +34,17 @@ Core_File :: struct {
 	read_only: bool,
 }
 
+MMAP_CHUNK_SIZE :: i64(64 * 1024 * 1024)
+
 // Core_Buffered_File wraps an OS file handle with an in-memory contiguous write window
-// matching xitdb's CoreBufferedFile semantics.
+// matching xitdb's CoreBufferedFile semantics. When `mmap_enabled` is true (exclusively
+// locked writable handles by default), committed bytes are served via immutable 64 MiB
+// POSIX `MAP_SHARED` chunks plus a single `< 64 MiB` tail segment to avoid per-slot
+// `pread` syscalls and full-file `munmap` teardowns on append.
+//
+// Slices returned by `core_slice_at` / `core_read_block_at` are valid only until the
+// next write/flush/truncate/destroy. Concurrent readers and writers on `Core_Buffered_File`
+// require external synchronization (such as an RWLock).
 Core_Buffered_File :: struct {
 	memory:          Core_Memory,
 	memory_max_size: i64,
@@ -43,6 +52,11 @@ Core_Buffered_File :: struct {
 	pos:             i64,
 	file:            Core_File,
 	file_len:        Maybe(i64),
+	mmap_enabled:    bool,
+	mmap_chunks:     [dynamic][^]u8,
+	mmap_tail_data:  [^]u8,
+	mmap_tail_off:   i64,
+	mmap_tail_len:   i64,
 }
 
 OVERLAY_PAGE_SIZE :: 4096
@@ -58,12 +72,14 @@ OVERLAY_PAGE_SIZE :: 4096
 // must outlive it; the parent may keep appending/committing past `base_size` concurrently on the
 // same thread without affecting the overlay's view.
 Core_Overlay :: struct {
-	base:      ^Core,
-	base_size: i64,
-	pages:     map[i64][]u8,
-	tail:      Core_Memory,
-	pos:       i64,
-	allocator: runtime.Allocator,
+	base:           ^Core,
+	base_size:      i64,
+	base_mmap_data: [^]u8,
+	base_mmap_len:  i64,
+	pages:          map[i64][]u8,
+	tail:           Core_Memory,
+	pos:            i64,
+	allocator:      runtime.Allocator,
 }
 
 // Core is the unified storage backend union.
@@ -176,9 +192,11 @@ core_file_open :: proc(path: string, flags := os.File_Flags{.Read, .Write, .Crea
 
 // Wraps an already-open `^os.File` with a write buffer without acquiring an OS file lock.
 // Pass `read_only = true` for read-only handles so `core_set_length` remains a no-op.
-core_buffered_file_init :: proc(file: ^os.File, buffer_size: i64 = DEFAULT_BUFFER_SIZE, fsync := true, allocator := context.allocator, read_only := false) -> Core {
+// Pass `enable_mmap = true` only when the caller guarantees no external process/handle
+// can truncate the file while this handle is open.
+core_buffered_file_init :: proc(file: ^os.File, buffer_size: i64 = DEFAULT_BUFFER_SIZE, fsync := true, allocator := context.allocator, read_only := false, enable_mmap := false) -> Core {
 	sz := buffer_size if buffer_size > 0 else DEFAULT_BUFFER_SIZE
-	return Core_Buffered_File{
+	bf := Core_Buffered_File{
 		memory = Core_Memory{
 			buf       = make([dynamic]u8, 0, int(min(sz, 65536)), allocator),
 			pos       = 0,
@@ -189,13 +207,19 @@ core_buffered_file_init :: proc(file: ^os.File, buffer_size: i64 = DEFAULT_BUFFE
 		pos             = 0,
 		file            = Core_File{file = file, fsync = fsync, read_only = read_only},
 		file_len        = nil,
+		mmap_enabled    = enable_mmap && !read_only,
 	}
+	if bf.mmap_enabled {
+		_buffered_mmap_refresh(&bf)
+	}
+	return bf
 }
 
 @(require_results)
 core_buffered_file_open :: proc(path: string, buffer_size: i64 = DEFAULT_BUFFER_SIZE, flags := os.File_Flags{.Read, .Write, .Create}, fsync := true, allocator := context.allocator, lock := true) -> (c: Core, err: Error) {
 	f := _open_and_lock_file(path, flags, lock) or_return
-	return core_buffered_file_init(f, buffer_size, fsync, allocator, !_is_writable_flags(flags)), nil
+	writable := _is_writable_flags(flags)
+	return core_buffered_file_init(f, buffer_size, fsync, allocator, !writable, enable_mmap = lock && writable), nil
 }
 
 // Creates a copy-on-write overlay over the first `base_size` bytes of `base` (see `Core_Overlay`).
@@ -214,6 +238,14 @@ core_overlay_init :: proc(base: ^Core, base_size: i64, allocator := context.allo
 		pages     = make(map[i64][]u8, 4, allocator),
 		tail      = tail.(Core_Memory),
 		allocator = allocator,
+	}
+	// Give overlays over mmap-enabled buffered files their own independent read-only
+	// mapping of [0, base_size) so concurrent parent tail remaps cannot unmap fork reads.
+	#partial switch &bf in base {
+	case Core_Buffered_File:
+		if bf.mmap_enabled && base_size > 0 && bf.file.file != nil {
+			o.base_mmap_data, o.base_mmap_len = _core_mmap_read_only(bf.file.file, 0, base_size)
+		}
 	}
 	// Snapshot the header page: the parent rewrites its root header in place on every commit.
 	if base_size > 0 {
@@ -255,6 +287,11 @@ _memory_destroy :: proc(m: ^Core_Memory) {
 
 @(private)
 _overlay_destroy :: proc(o: ^Core_Overlay) {
+	if o.base_mmap_data != nil {
+		_core_munmap(o.base_mmap_data, o.base_mmap_len)
+		o.base_mmap_data = nil
+		o.base_mmap_len = 0
+	}
 	for _, page in o.pages {
 		delete(page, o.allocator)
 	}
@@ -312,6 +349,9 @@ _overlay_read_at :: proc(o: ^Core_Overlay, pos: i64, p: []u8) -> (read_n: int, e
 			if page, ok := o.pages[idx]; ok {
 				off := int(cur - idx * OVERLAY_PAGE_SIZE)
 				copy(p[total:total + chunk], page[off:off + chunk])
+			} else if o.base_mmap_data != nil && cur >= 0 && cur <= o.base_mmap_len && i64(chunk) <= o.base_mmap_len - cur {
+				cpos := int(cur)
+				copy(p[total:total + chunk], o.base_mmap_data[cpos:cpos + chunk])
 			} else {
 				core_read_exact_at(o.base, cur, p[total:total + chunk]) or_return
 			}
@@ -379,6 +419,10 @@ _overlay_slice_at :: proc(o: ^Core_Overlay, pos: i64, n: int) -> (slice: []u8, i
 			return nil, false, nil // partially copied range: fall back to positional reads
 		}
 	}
+	if o.base_mmap_data != nil && pos <= o.base_mmap_len && i64(n) <= o.base_mmap_len - pos {
+		p := int(pos)
+		return o.base_mmap_data[p : p + n], true, nil
+	}
 	return core_slice_at(o.base, pos, n)
 }
 
@@ -392,7 +436,8 @@ core_destroy :: proc(c: ^Core, close_file := false) -> Error {
 			v.file = nil
 		}
 	case Core_Buffered_File:
-		_ = _buffered_flush(&v)
+		_ = _buffered_flush(&v, refresh_mmap = false)
+		_buffered_mmap_unmap(&v)
 		if v.memory.vmem_reserved > 0 {
 			if raw_data(v.memory.buf) != nil {
 				vmem.release(raw_data(v.memory.buf), uint(v.memory.vmem_reserved))
@@ -433,11 +478,171 @@ _buffered_write_to_file :: proc(bf: ^Core_Buffered_File, pos: i64, data: []u8) -
 }
 
 @(private)
-_buffered_flush :: proc(bf: ^Core_Buffered_File) -> Error {
-	bf.file_len = nil
+_buffered_mmap_unmap :: proc(bf: ^Core_Buffered_File) {
+	if bf.mmap_tail_data != nil {
+		_core_munmap(bf.mmap_tail_data, bf.mmap_tail_len)
+		bf.mmap_tail_data = nil
+		bf.mmap_tail_len = 0
+		bf.mmap_tail_off = 0
+	}
+	for ptr, i in bf.mmap_chunks {
+		if ptr != nil {
+			_core_munmap(ptr, MMAP_CHUNK_SIZE)
+		}
+		bf.mmap_chunks[i] = nil
+	}
+	delete(bf.mmap_chunks)
+	bf.mmap_chunks = nil
+}
+
+@(private)
+_buffered_mmap_refresh :: proc(bf: ^Core_Buffered_File, known_len: i64 = -1) {
+	if !bf.mmap_enabled || bf.file.file == nil {
+		_buffered_mmap_unmap(bf)
+		return
+	}
+	disk_len := known_len
+	if disk_len < 0 {
+		sz, err := os.file_size(bf.file.file)
+		if err != nil {
+			_buffered_mmap_unmap(bf)
+			return
+		}
+		disk_len = sz
+	}
+	bf.file_len = disk_len
+	if disk_len <= 0 {
+		_buffered_mmap_unmap(bf)
+		return
+	}
+	want_full := int(disk_len / MMAP_CHUNK_SIZE)
+	tail_off := i64(want_full) * MMAP_CHUNK_SIZE
+	tail_len := disk_len - tail_off
+
+	if len(bf.mmap_chunks) == want_full &&
+	   bf.mmap_tail_off == tail_off &&
+	   bf.mmap_tail_len == tail_len &&
+	   (tail_len == 0 || bf.mmap_tail_data != nil) {
+		return
+	}
+
+	// Shrink: unmap any full chunks beyond the new file length.
+	for len(bf.mmap_chunks) > want_full {
+		ptr := pop(&bf.mmap_chunks)
+		if ptr != nil {
+			_core_munmap(ptr, MMAP_CHUNK_SIZE)
+		}
+	}
+
+	// Grow: append newly completed 64 MiB immutable chunks without unmapping existing ones.
+	for len(bf.mmap_chunks) < want_full {
+		chunk_off := i64(len(bf.mmap_chunks)) * MMAP_CHUNK_SIZE
+		ptr, mapped := _core_mmap_read_only(bf.file.file, chunk_off, MMAP_CHUNK_SIZE)
+		if ptr == nil || mapped != MMAP_CHUNK_SIZE {
+			break
+		}
+		if bf.mmap_chunks == nil {
+			bf.mmap_chunks = make([dynamic][^]u8, 0, want_full, bf.memory.allocator)
+		}
+		if _, a_err := append(&bf.mmap_chunks, ptr); a_err != .None {
+			_core_munmap(ptr, MMAP_CHUNK_SIZE)
+			break
+		}
+	}
+
+	if len(bf.mmap_chunks) != want_full {
+		if bf.mmap_tail_data != nil {
+			_core_munmap(bf.mmap_tail_data, bf.mmap_tail_len)
+			bf.mmap_tail_data = nil
+			bf.mmap_tail_off = 0
+			bf.mmap_tail_len = 0
+		}
+		return
+	}
+
+	if bf.mmap_tail_off != tail_off || bf.mmap_tail_len != tail_len || (tail_len > 0 && bf.mmap_tail_data == nil) {
+		if bf.mmap_tail_data != nil {
+			_core_munmap(bf.mmap_tail_data, bf.mmap_tail_len)
+			bf.mmap_tail_data = nil
+			bf.mmap_tail_off = 0
+			bf.mmap_tail_len = 0
+		}
+		if tail_len > 0 {
+			ptr, mapped := _core_mmap_read_only(bf.file.file, tail_off, tail_len)
+			if ptr != nil && mapped == tail_len {
+				bf.mmap_tail_data = ptr
+				bf.mmap_tail_off = tail_off
+				bf.mmap_tail_len = tail_len
+			}
+		}
+	}
+}
+
+@(private)
+_buffered_mmap_slice_at :: #force_inline proc(bf: ^Core_Buffered_File, pos: i64, n: i64) -> (slice: []u8, ok: bool) {
+	if !bf.mmap_enabled || pos < 0 || n < 0 || pos > max(i64) - n {
+		return nil, false
+	}
+	buf_len := i64(len(bf.memory.buf))
+	if buf_len > 0 && (pos < bf.memory_pos || pos - bf.memory_pos < buf_len) && pos + n > bf.memory_pos {
+		return nil, false
+	}
+	chunk_idx := pos / MMAP_CHUNK_SIZE
+	if chunk_idx < i64(len(bf.mmap_chunks)) {
+		off := pos - chunk_idx * MMAP_CHUNK_SIZE
+		if n <= MMAP_CHUNK_SIZE - off {
+			p := int(off)
+			return bf.mmap_chunks[int(chunk_idx)][p : p + int(n)], true
+		}
+		return nil, false
+	}
+	if bf.mmap_tail_data != nil && pos >= bf.mmap_tail_off {
+		rel := pos - bf.mmap_tail_off
+		if rel <= bf.mmap_tail_len && n <= bf.mmap_tail_len - rel {
+			p := int(rel)
+			return bf.mmap_tail_data[p : p + int(n)], true
+		}
+	}
+	return nil, false
+}
+
+@(private)
+_buffered_mmap_avail_at :: #force_inline proc(bf: ^Core_Buffered_File, pos: i64, max_size: int) -> (slice: []u8, ok: bool) {
+	if !bf.mmap_enabled || pos < 0 || max_size <= 0 {
+		return nil, false
+	}
+	chunk_idx := pos / MMAP_CHUNK_SIZE
+	if chunk_idx < i64(len(bf.mmap_chunks)) {
+		off := pos - chunk_idx * MMAP_CHUNK_SIZE
+		copy_n := int(min(i64(max_size), MMAP_CHUNK_SIZE - off))
+		if copy_n > 0 {
+			p := int(off)
+			return bf.mmap_chunks[int(chunk_idx)][p : p + copy_n], true
+		}
+		return nil, false
+	}
+	if bf.mmap_tail_data != nil && pos >= bf.mmap_tail_off && pos < bf.mmap_tail_off + bf.mmap_tail_len {
+		rel := pos - bf.mmap_tail_off
+		copy_n := int(min(i64(max_size), bf.mmap_tail_len - rel))
+		if copy_n > 0 {
+			p := int(rel)
+			return bf.mmap_tail_data[p : p + copy_n], true
+		}
+	}
+	return nil, false
+}
+
+@(private)
+_buffered_flush :: proc(bf: ^Core_Buffered_File, refresh_mmap := false) -> Error {
+	if !bf.mmap_enabled {
+		bf.file_len = nil
+	}
 	if len(bf.memory.buf) > 0 {
 		_buffered_write_to_file(bf, bf.memory_pos, bf.memory.buf[:]) or_return
 		clear(&bf.memory.buf)
+	}
+	if refresh_mmap {
+		_buffered_mmap_refresh(bf)
 	}
 	return nil
 }
@@ -508,7 +713,7 @@ core_flush :: proc(c: ^Core) -> Error {
 	case Core_File:
 		return os.flush(v.file)
 	case Core_Buffered_File:
-		_buffered_flush(&v) or_return
+		_buffered_flush(&v, refresh_mmap = true) or_return
 		return os.flush(v.file.file)
 	case Core_Overlay:
 		return nil
@@ -526,7 +731,7 @@ core_sync :: proc(c: ^Core) -> Error {
 		}
 		return os.sync(v.file)
 	case Core_Buffered_File:
-		_buffered_flush(&v) or_return
+		_buffered_flush(&v, refresh_mmap = true) or_return
 		if !v.file.fsync {
 			return nil
 		}
@@ -586,6 +791,7 @@ core_set_length :: proc(c: ^Core, new_len: i64) -> Error {
 				clear(&v.memory.buf)
 				v.memory_pos = new_len
 				v.file_len = new_len
+				_buffered_mmap_refresh(&v, new_len)
 				if v.pos > new_len {
 					v.pos = new_len
 				}
@@ -593,6 +799,7 @@ core_set_length :: proc(c: ^Core, new_len: i64) -> Error {
 			}
 		}
 		os.truncate(v.file.file, new_len) or_return
+		_buffered_mmap_refresh(&v, new_len)
 		if new_len <= v.memory_pos {
 			clear(&v.memory.buf)
 			v.memory_pos = new_len
@@ -659,9 +866,14 @@ core_read :: proc(c: ^Core, p: []u8) -> (read_n: int, err: Error) {
 			v.pos += i64(size)
 			return size, nil
 		}
-		os.seek(v.file.file, v.pos, .Start) or_return
 		before_buffer := buf_len > 0 && v.pos < v.memory_pos
 		max_size := int(min(i64(len(p)), v.memory_pos - v.pos)) if before_buffer else len(p)
+		if sl, ok := _buffered_mmap_avail_at(&v, v.pos, max_size); ok {
+			copy(p[:len(sl)], sl)
+			v.pos += i64(len(sl))
+			return len(sl), nil
+		}
+		os.seek(v.file.file, v.pos, .Start) or_return
 		n, r_err := os.read(v.file.file, p[:max_size])
 		if before_buffer && (r_err == nil || r_err == io.Error.EOF) {
 			if n == 0 && max_size > 0 {
@@ -762,6 +974,10 @@ core_read_at :: proc(c: ^Core, pos: i64, p: []u8) -> (read_n: int, err: Error) {
 		}
 		before_buffer := buf_len > 0 && pos < v.memory_pos
 		max_size := int(min(i64(len(p)), v.memory_pos - pos)) if before_buffer else len(p)
+		if sl, ok := _buffered_mmap_avail_at(&v, pos, max_size); ok {
+			copy(p[:len(sl)], sl)
+			return len(sl), nil
+		}
 		n, r_err := os.read_at(v.file.file, p[:max_size], pos)
 		if before_buffer && (r_err == nil || r_err == io.Error.EOF) {
 			if n == 0 && max_size > 0 {
@@ -810,6 +1026,10 @@ core_read_exact_at :: proc(c: ^Core, pos: i64, p: []u8) -> Error {
 				copy(p, v.memory.buf[mem_off : mem_off + len(p)])
 				return nil
 			}
+		}
+		if sl, ok := _buffered_mmap_slice_at(&v, pos, i64(len(p))); ok {
+			copy(p, sl)
+			return nil
 		}
 	}
 	total := 0
@@ -862,6 +1082,10 @@ core_read_short_at :: proc(c: ^Core, pos: i64, p: []u8) -> (block: []u8, err: Er
 				return p, nil
 			}
 		}
+		if sl, ok := _buffered_mmap_slice_at(&v, pos, i64(len(p))); ok {
+			copy(p, sl)
+			return p, nil
+		}
 	}
 	total := 0
 	for total < len(p) {
@@ -904,6 +1128,9 @@ core_read_block_at :: #force_inline proc(c: ^Core, pos: i64, buf: []u8) -> (bloc
 				mem_off := int(rel_off)
 				return v.memory.buf[mem_off : mem_off + len(buf)], nil
 			}
+		}
+		if sl, ok := _buffered_mmap_slice_at(&v, pos, i64(len(buf))); ok {
+			return sl, nil
 		}
 	}
 	return core_read_short_at(c, pos, buf)
@@ -985,10 +1212,11 @@ core_write_all :: proc(c: ^Core, p: []u8) -> Error {
 	case Core_Buffered_File:
 		n := i64(len(p))
 		buf_size := i64(len(v.memory.buf))
-		if buf_size == 0 ||
-		   v.pos > v.memory_pos + buf_size ||
-		   (v.pos >= v.memory_pos && v.pos - v.memory_pos + n > v.memory_max_size) {
-			_buffered_flush(&v) or_return
+		if buf_size == 0 {
+			v.memory_pos = v.pos
+		} else if v.pos > v.memory_pos + buf_size ||
+		          (v.pos >= v.memory_pos && v.pos - v.memory_pos + n > v.memory_max_size) {
+			_buffered_flush(&v, refresh_mmap = false) or_return
 			v.memory_pos = v.pos
 		}
 		if v.pos >= v.memory_pos && v.pos - v.memory_pos + n <= v.memory_max_size {
@@ -1005,7 +1233,7 @@ core_write_all :: proc(c: ^Core, p: []u8) -> Error {
 			copy(v.memory.buf[rel_off:end_off], p)
 		} else {
 			if v.pos < v.memory_pos + i64(len(v.memory.buf)) && v.pos + n > v.memory_pos {
-				_buffered_flush(&v) or_return
+				_buffered_flush(&v, refresh_mmap = false) or_return
 			}
 			if _, ok := v.file_len.?; !ok {
 				v.file_len = os.file_size(v.file.file) or_return
@@ -1041,6 +1269,9 @@ core_slice_at :: #force_inline proc(c: ^Core, pos: i64, n: int) -> (slice: []u8,
 		if buf_len > 0 && pos >= v.memory_pos && pos <= v.memory_pos + buf_len && i64(n) <= (v.memory_pos + buf_len) - pos {
 			mem_off := int(pos - v.memory_pos)
 			return v.memory.buf[mem_off : mem_off + n], true, nil
+		}
+		if sl, ok := _buffered_mmap_slice_at(&v, pos, i64(n)); ok {
+			return sl, true, nil
 		}
 	case Core_Overlay:
 		return _overlay_slice_at(&v, pos, n)
@@ -1119,6 +1350,11 @@ core_read_i64 :: #force_inline proc(c: ^Core) -> (res: i64, err: Error) {
 			v.pos += 8
 			return res, nil
 		}
+		if sl, ok := _buffered_mmap_slice_at(&v, v.pos, 8); ok {
+			res = i64(endian.unchecked_get_u64be(sl))
+			v.pos += 8
+			return res, nil
+		}
 	}
 	b: [8]u8 = ---
 	core_read_exact(c, b[:]) or_return
@@ -1158,6 +1394,11 @@ core_read_slot_raw :: #force_inline proc(c: ^Core) -> (s: Slot, err: Error) {
 		if buf_len > 0 && v.pos >= v.memory_pos && v.pos <= mem_end && SLOT_LENGTH <= mem_end - v.pos {
 			mem_off := int(v.pos - v.memory_pos)
 			s = slot_from_slice_raw(v.memory.buf[mem_off : mem_off + SLOT_LENGTH])
+			v.pos += SLOT_LENGTH
+			return s, nil
+		}
+		if sl, ok := _buffered_mmap_slice_at(&v, v.pos, SLOT_LENGTH); ok {
+			s = slot_from_slice_raw(sl)
 			v.pos += SLOT_LENGTH
 			return s, nil
 		}
@@ -1204,6 +1445,9 @@ core_read_byte_at :: #force_inline proc(c: ^Core, pos: i64) -> (v: u8, err: Erro
 		if buf_len > 0 && pos >= m.memory_pos && pos < m.memory_pos + buf_len {
 			return m.memory.buf[int(pos - m.memory_pos)], nil
 		}
+		if sl, ok := _buffered_mmap_slice_at(&m, pos, 1); ok {
+			return sl[0], nil
+		}
 	}
 	b: [1]u8 = ---
 	core_read_exact_at(c, pos, b[:]) or_return
@@ -1241,6 +1485,9 @@ core_read_i64_at :: #force_inline proc(c: ^Core, pos: i64) -> (res: i64, err: Er
 			mem_off := int(pos - v.memory_pos)
 			return i64(endian.unchecked_get_u64be(v.memory.buf[mem_off : mem_off + 8])), nil
 		}
+		if sl, ok := _buffered_mmap_slice_at(&v, pos, 8); ok {
+			return i64(endian.unchecked_get_u64be(sl)), nil
+		}
 	}
 	b: [8]u8 = ---
 	core_read_exact_at(c, pos, b[:]) or_return
@@ -1273,6 +1520,9 @@ core_read_slot_raw_at :: #force_inline proc(c: ^Core, pos: i64) -> (s: Slot, err
 		if buf_len > 0 && pos >= v.memory_pos && pos <= mem_end && SLOT_LENGTH <= mem_end - pos {
 			mem_off := int(pos - v.memory_pos)
 			return slot_from_slice_raw(v.memory.buf[mem_off : mem_off + SLOT_LENGTH]), nil
+		}
+		if sl, ok := _buffered_mmap_slice_at(&v, pos, SLOT_LENGTH); ok {
+			return slot_from_slice_raw(sl), nil
 		}
 	}
 	buf: [SLOT_LENGTH]u8 = ---
