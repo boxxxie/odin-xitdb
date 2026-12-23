@@ -459,7 +459,7 @@ test_file_open_write_append_locks_and_readonly_init :: proc(t: ^testing.T) {
 
 @(test)
 test_buffered_file_mmap_reads_shadowing_growth_and_truncate :: proc(t: ^testing.T) {
-	when ODIN_OS == .Linux || ODIN_OS == .Darwin || ODIN_OS == .FreeBSD || ODIN_OS == .OpenBSD || ODIN_OS == .NetBSD {
+	when ODIN_OS == .Linux || ODIN_OS == .Darwin || ODIN_OS == .FreeBSD || ODIN_OS == .NetBSD {
 		defer free_all(context.temp_allocator)
 
 		path := test_temp_path(t, "mmap.xit")
@@ -478,8 +478,9 @@ test_buffered_file_mmap_reads_shadowing_growth_and_truncate :: proc(t: ^testing.
 		testing.expect_value(t, xitdb.core_flush(&c), nil)
 
 		bf := &c.(xitdb.Core_Buffered_File)
-		testing.expect(t, bf.mmap_data != nil)
-		testing.expect_value(t, bf.mmap_len, i64(64))
+		testing.expect(t, bf.mmap_enabled)
+		testing.expect(t, bf.mmap_tail_data != nil)
+		testing.expect_value(t, bf.mmap_tail_len, i64(64))
 
 		// Zero-copy slice served straight from mmap.
 		sl, in_mem, sl_err := xitdb.core_slice_at(&c, 0, 8)
@@ -488,55 +489,177 @@ test_buffered_file_mmap_reads_shadowing_growth_and_truncate :: proc(t: ^testing.
 		testing.expect_value(t, sl[0], u8(1))
 		testing.expect_value(t, sl[7], u8(8))
 
-		// Dirty overwrite at offset 0 before flush must shadow mmap bytes.
+		// Exercise read fast paths purely within mmap.
+		b0, b0_err := xitdb.core_read_byte_at(&c, 2)
+		testing.expect_value(t, b0_err, nil)
+		testing.expect_value(t, b0, u8(3))
+
+		_, i64_at_err := xitdb.core_read_i64_at(&c, 0)
+		testing.expect_value(t, i64_at_err, nil)
+
 		testing.expect_value(t, xitdb.core_seek_to(&c, 0), nil)
+		_, i64_seq_err := xitdb.core_read_i64(&c)
+		testing.expect_value(t, i64_seq_err, nil)
+
+		_, slot_at_err := xitdb.core_read_slot_raw_at(&c, 8)
+		testing.expect_value(t, slot_at_err, nil)
+
+		testing.expect_value(t, xitdb.core_seek_to(&c, 8), nil)
+		_, slot_seq_err := xitdb.core_read_slot_raw(&c)
+		testing.expect_value(t, slot_seq_err, nil)
+
+		blk_buf: [16]u8
+		blk, blk_err := xitdb.core_read_block_at(&c, 16, blk_buf[:])
+		testing.expect_value(t, blk_err, nil)
+		testing.expect_value(t, len(blk), 16)
+		testing.expect_value(t, blk[0], u8(17))
+
+		short_buf: [16]u8
+		sh, sh_err := xitdb.core_read_short_at(&c, 56, short_buf[:])
+		testing.expect_value(t, sh_err, nil)
+		testing.expect_value(t, len(sh), 8)
+		testing.expect_value(t, sh[7], u8(64))
+
+		// Dirty overwrite at offset 4 before flush must shadow mmap bytes.
+		testing.expect_value(t, xitdb.core_seek_to(&c, 4), nil)
 		dirty := [4]u8{0xAA, 0xBB, 0xCC, 0xDD}
 		testing.expect_value(t, xitdb.core_write_all(&c, dirty[:]), nil)
 
 		// Read fully inside dirty window.
 		head_buf: [4]u8
-		testing.expect_value(t, xitdb.core_read_exact_at(&c, 0, head_buf[:]), nil)
+		testing.expect_value(t, xitdb.core_read_exact_at(&c, 4, head_buf[:]), nil)
 		testing.expect_value(t, head_buf, dirty)
 
-		// Read spanning dirty prefix [0..4) and committed mmap bytes [4..8).
-		span_buf: [8]u8
+		// Read spanning before -> dirty -> after.
+		span_buf: [12]u8
 		testing.expect_value(t, xitdb.core_read_exact_at(&c, 0, span_buf[:]), nil)
-		testing.expect_value(t, span_buf[0], u8(0xAA))
-		testing.expect_value(t, span_buf[3], u8(0xDD))
-		testing.expect_value(t, span_buf[4], u8(5))
-		testing.expect_value(t, span_buf[7], u8(8))
+		testing.expect_value(t, span_buf[0], u8(1))
+		testing.expect_value(t, span_buf[3], u8(4))
+		testing.expect_value(t, span_buf[4], u8(0xAA))
+		testing.expect_value(t, span_buf[7], u8(0xDD))
+		testing.expect_value(t, span_buf[8], u8(9))
+		testing.expect_value(t, span_buf[11], u8(12))
+
+		// Sequential core_read spanning before -> dirty.
+		testing.expect_value(t, xitdb.core_seek_to(&c, 2), nil)
+		seq_buf: [6]u8
+		seq_n, seq_err := xitdb.core_read(&c, seq_buf[:])
+		testing.expect_value(t, seq_err, nil)
+		testing.expect_value(t, seq_n, 2)
+		testing.expect_value(t, seq_buf[0], u8(3))
+		testing.expect_value(t, seq_buf[1], u8(4))
+		seq_n2, seq_err2 := xitdb.core_read(&c, seq_buf[2:])
+		testing.expect_value(t, seq_err2, nil)
+		testing.expect_value(t, seq_n2, 4)
+		testing.expect_value(t, seq_buf[2], u8(0xAA))
+		testing.expect_value(t, seq_buf[5], u8(0xDD))
 
 		// Flush commits dirty prefix and keeps mmap coherent.
 		testing.expect_value(t, xitdb.core_flush(&c), nil)
-		sl2, in_mem2, sl2_err := xitdb.core_slice_at(&c, 0, 4)
+		sl2, in_mem2, sl2_err := xitdb.core_slice_at(&c, 4, 4)
 		testing.expect_value(t, sl2_err, nil)
 		testing.expect(t, in_mem2)
 		testing.expect_value(t, sl2[0], u8(0xAA))
 		testing.expect_value(t, sl2[3], u8(0xDD))
 
-		// Append growth refreshes mmap_len on flush.
-		testing.expect_value(t, xitdb.core_seek_to(&c, 64), nil)
-		tail := make([]u8, 128, context.temp_allocator)
-		for i in 0 ..< len(tail) {
-			tail[i] = u8(0x80 + (i % 64))
+		// Grow past multiple OS pages (16 KiB) and verify overlay independence.
+		big := make([]u8, 16384, context.temp_allocator)
+		for i in 0 ..< len(big) {
+			big[i] = u8((i * 13 + 7) & 0xff)
 		}
-		testing.expect_value(t, xitdb.core_write_all(&c, tail), nil)
+		testing.expect_value(t, xitdb.core_seek_to(&c, 0), nil)
+		testing.expect_value(t, xitdb.core_write_all(&c, big), nil)
 		testing.expect_value(t, xitdb.core_flush(&c), nil)
-		testing.expect_value(t, bf.mmap_len, i64(192))
+		testing.expect_value(t, bf.mmap_tail_len, i64(16384))
 
-		tail_sl, tail_in_mem, tail_err := xitdb.core_slice_at(&c, 188, 4)
-		testing.expect_value(t, tail_err, nil)
-		testing.expect(t, tail_in_mem)
-		testing.expect_value(t, tail_sl[3], tail[127])
+		// Overlay over Core_Buffered_File gets its own read-only base mapping.
+		ov, ov_err := xitdb.core_overlay_init(&c, 16384)
+		testing.expect_value(t, ov_err, nil)
+		defer xitdb.core_destroy(&ov)
+		ov_s := &ov.(xitdb.Core_Overlay)
+		testing.expect(t, ov_s.base_mmap_data != nil)
+		testing.expect_value(t, ov_s.base_mmap_len, i64(16384))
 
-		// Truncate shrinks mmap cleanly with zero SIGBUS.
-		testing.expect_value(t, xitdb.core_set_length(&c, 16), nil)
-		testing.expect_value(t, bf.mmap_len, i64(16))
-		_, oob_in_mem, oob_err := xitdb.core_slice_at(&c, 16, 4)
-		testing.expect(t, oob_err != nil || !oob_in_mem)
-		trunc_buf: [16]u8
-		testing.expect_value(t, xitdb.core_read_exact_at(&c, 0, trunc_buf[:]), nil)
-		testing.expect_value(t, trunc_buf[0], u8(0xAA))
-		testing.expect_value(t, trunc_buf[15], u8(16))
+		// Parent appends and flushes; overlay reads remain exact.
+		extra := make([]u8, 4096, context.temp_allocator)
+		for i in 0 ..< len(extra) {
+			extra[i] = u8(0x55)
+		}
+		testing.expect_value(t, xitdb.core_seek_to(&c, 16384), nil)
+		testing.expect_value(t, xitdb.core_write_all(&c, extra), nil)
+		testing.expect_value(t, xitdb.core_flush(&c), nil)
+		testing.expect_value(t, bf.mmap_tail_len, i64(20480))
+
+		ov_sl, ov_in_mem, ov_sl_err := xitdb.core_slice_at(&ov, 8192, 8)
+		testing.expect_value(t, ov_sl_err, nil)
+		testing.expect(t, ov_in_mem)
+		testing.expect_value(t, ov_sl[0], big[8192])
+		testing.expect_value(t, ov_sl[7], big[8199])
+
+		// Read-only handle never enables mmap, staying safe on concurrent writer truncate.
+		ro_c, ro_err := xitdb.core_buffered_file_open(path, 4096, {.Read}, false)
+		testing.expect_value(t, ro_err, nil)
+		defer xitdb.core_destroy(&ro_c, close_file = true)
+		ro_bf := &ro_c.(xitdb.Core_Buffered_File)
+		testing.expect(t, !ro_bf.mmap_enabled)
+		testing.expect(t, ro_bf.mmap_tail_data == nil)
+
+		// Truncate across multiple OS page boundaries (20 KiB -> 4 KiB -> 0).
+		testing.expect_value(t, xitdb.core_set_length(&c, 4096), nil)
+		testing.expect_value(t, bf.mmap_tail_len, i64(4096))
+		_, oob_in_mem, oob_err := xitdb.core_slice_at(&c, 8192, 4)
+		testing.expect_value(t, oob_err, nil)
+		testing.expect(t, !oob_in_mem)
+		oob_buf: [4]u8
+		testing.expect_value(t, xitdb.core_read_exact_at(&c, 8192, oob_buf[:]), xitdb.Xitdb_Error.Unexpected_EOF)
+		testing.expect_value(t, xitdb.core_read_exact_at(&ro_c, 8192, oob_buf[:]), xitdb.Xitdb_Error.Unexpected_EOF)
+
+		testing.expect_value(t, xitdb.core_set_length(&c, 0), nil)
+		testing.expect(t, bf.mmap_tail_data == nil)
+		testing.expect_value(t, bf.mmap_tail_len, i64(0))
+		testing.expect_value(t, xitdb.core_read_exact_at(&ro_c, 0, oob_buf[:]), xitdb.Xitdb_Error.Unexpected_EOF)
+
+		// Unlocked writable handle must not enable mmap.
+		ul_c, ul_err := xitdb.core_buffered_file_open(path, 4096, {.Read, .Write}, false, context.allocator, lock = false)
+		testing.expect_value(t, ul_err, nil)
+		defer xitdb.core_destroy(&ul_c, close_file = true)
+		ul_bf := &ul_c.(xitdb.Core_Buffered_File)
+		testing.expect(t, !ul_bf.mmap_enabled)
+		testing.expect(t, ul_bf.mmap_tail_data == nil)
+	}
+}
+
+@(test)
+test_buffered_file_mmap_preserved_on_truncate_failure :: proc(t: ^testing.T) {
+	when ODIN_OS == .Linux || ODIN_OS == .Darwin || ODIN_OS == .FreeBSD || ODIN_OS == .NetBSD {
+		defer free_all(context.temp_allocator)
+
+		path := test_temp_path(t, "mmap_trunc_fail.xit")
+		_ = os.remove(path)
+		defer _ = os.remove(path)
+
+		seed, seed_err := xitdb.core_buffered_file_open(path, 4096, {.Read, .Write, .Create, .Trunc}, false)
+		testing.expect_value(t, seed_err, nil)
+		data := make([]u8, 8192, context.temp_allocator)
+		for i in 0 ..< len(data) {
+			data[i] = u8(i & 0xff)
+		}
+		testing.expect_value(t, xitdb.core_write_all(&seed, data), nil)
+		testing.expect_value(t, xitdb.core_flush(&seed), nil)
+		testing.expect_value(t, xitdb.core_destroy(&seed, close_file = true), nil)
+
+		// Open read-only fd but pass read_only=false + enable_mmap=true to force os.truncate failure.
+		ro_f, f_err := os.open(path, {.Read})
+		testing.expect_value(t, f_err, nil)
+		c := xitdb.core_buffered_file_init(ro_f, 4096, fsync = false, read_only = false, enable_mmap = true)
+		defer xitdb.core_destroy(&c, close_file = true)
+		bf := &c.(xitdb.Core_Buffered_File)
+		testing.expect(t, bf.mmap_tail_data != nil)
+		testing.expect_value(t, bf.mmap_tail_len, i64(8192))
+
+		trunc_err := xitdb.core_set_length(&c, 16)
+		testing.expect(t, trunc_err != nil)
+		testing.expect(t, bf.mmap_tail_data != nil)
+		testing.expect_value(t, bf.mmap_tail_len, i64(8192))
 	}
 }

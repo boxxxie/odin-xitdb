@@ -194,6 +194,9 @@ database_init :: proc(core: ^Core, hasher := Hasher{}) -> (db: Database, err: Er
 		bf.memory_pos = 0
 		bf.pos = 0
 		bf.file_len = nil
+		if bf.mmap_enabled {
+			_buffered_mmap_refresh(&bf)
+		}
 	}
 
 	db.core = core

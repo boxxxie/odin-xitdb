@@ -1,14 +1,13 @@
 #+build !linux
 #+build !darwin
 #+build !freebsd
-#+build !openbsd
 #+build !netbsd
 package xitdb
 
 import "core:os"
 
 @(private)
-_core_mmap_read_only :: proc(_: ^os.File, _: i64) -> (data: [^]u8, mapped_len: i64) {
+_core_mmap_read_only :: proc(_: ^os.File, _: i64, _: i64) -> (data: [^]u8, mapped_len: i64) {
 	return nil, 0
 }
 
