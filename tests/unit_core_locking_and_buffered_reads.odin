@@ -456,3 +456,87 @@ test_file_open_write_append_locks_and_readonly_init :: proc(t: ^testing.T) {
 	testing.expect_value(t, len2, i64(5))
 	testing.expect_value(t, xitdb.core_destroy(&ro_buf, close_file = true), nil)
 }
+
+@(test)
+test_buffered_file_mmap_reads_shadowing_growth_and_truncate :: proc(t: ^testing.T) {
+	when ODIN_OS == .Linux || ODIN_OS == .Darwin || ODIN_OS == .FreeBSD || ODIN_OS == .OpenBSD || ODIN_OS == .NetBSD {
+		defer free_all(context.temp_allocator)
+
+		path := test_temp_path(t, "mmap.xit")
+		_ = os.remove(path)
+		defer _ = os.remove(path)
+
+		c, open_err := xitdb.core_buffered_file_open(path, 4096, {.Read, .Write, .Create, .Trunc}, false)
+		testing.expect_value(t, open_err, nil)
+		defer xitdb.core_destroy(&c, close_file = true)
+
+		initial := make([]u8, 64, context.temp_allocator)
+		for i in 0 ..< len(initial) {
+			initial[i] = u8(i + 1)
+		}
+		testing.expect_value(t, xitdb.core_write_all(&c, initial), nil)
+		testing.expect_value(t, xitdb.core_flush(&c), nil)
+
+		bf := &c.(xitdb.Core_Buffered_File)
+		testing.expect(t, bf.mmap_data != nil)
+		testing.expect_value(t, bf.mmap_len, i64(64))
+
+		// Zero-copy slice served straight from mmap.
+		sl, in_mem, sl_err := xitdb.core_slice_at(&c, 0, 8)
+		testing.expect_value(t, sl_err, nil)
+		testing.expect(t, in_mem)
+		testing.expect_value(t, sl[0], u8(1))
+		testing.expect_value(t, sl[7], u8(8))
+
+		// Dirty overwrite at offset 0 before flush must shadow mmap bytes.
+		testing.expect_value(t, xitdb.core_seek_to(&c, 0), nil)
+		dirty := [4]u8{0xAA, 0xBB, 0xCC, 0xDD}
+		testing.expect_value(t, xitdb.core_write_all(&c, dirty[:]), nil)
+
+		// Read fully inside dirty window.
+		head_buf: [4]u8
+		testing.expect_value(t, xitdb.core_read_exact_at(&c, 0, head_buf[:]), nil)
+		testing.expect_value(t, head_buf, dirty)
+
+		// Read spanning dirty prefix [0..4) and committed mmap bytes [4..8).
+		span_buf: [8]u8
+		testing.expect_value(t, xitdb.core_read_exact_at(&c, 0, span_buf[:]), nil)
+		testing.expect_value(t, span_buf[0], u8(0xAA))
+		testing.expect_value(t, span_buf[3], u8(0xDD))
+		testing.expect_value(t, span_buf[4], u8(5))
+		testing.expect_value(t, span_buf[7], u8(8))
+
+		// Flush commits dirty prefix and keeps mmap coherent.
+		testing.expect_value(t, xitdb.core_flush(&c), nil)
+		sl2, in_mem2, sl2_err := xitdb.core_slice_at(&c, 0, 4)
+		testing.expect_value(t, sl2_err, nil)
+		testing.expect(t, in_mem2)
+		testing.expect_value(t, sl2[0], u8(0xAA))
+		testing.expect_value(t, sl2[3], u8(0xDD))
+
+		// Append growth refreshes mmap_len on flush.
+		testing.expect_value(t, xitdb.core_seek_to(&c, 64), nil)
+		tail := make([]u8, 128, context.temp_allocator)
+		for i in 0 ..< len(tail) {
+			tail[i] = u8(0x80 + (i % 64))
+		}
+		testing.expect_value(t, xitdb.core_write_all(&c, tail), nil)
+		testing.expect_value(t, xitdb.core_flush(&c), nil)
+		testing.expect_value(t, bf.mmap_len, i64(192))
+
+		tail_sl, tail_in_mem, tail_err := xitdb.core_slice_at(&c, 188, 4)
+		testing.expect_value(t, tail_err, nil)
+		testing.expect(t, tail_in_mem)
+		testing.expect_value(t, tail_sl[3], tail[127])
+
+		// Truncate shrinks mmap cleanly with zero SIGBUS.
+		testing.expect_value(t, xitdb.core_set_length(&c, 16), nil)
+		testing.expect_value(t, bf.mmap_len, i64(16))
+		_, oob_in_mem, oob_err := xitdb.core_slice_at(&c, 16, 4)
+		testing.expect(t, oob_err != nil || !oob_in_mem)
+		trunc_buf: [16]u8
+		testing.expect_value(t, xitdb.core_read_exact_at(&c, 0, trunc_buf[:]), nil)
+		testing.expect_value(t, trunc_buf[0], u8(0xAA))
+		testing.expect_value(t, trunc_buf[15], u8(16))
+	}
+}
