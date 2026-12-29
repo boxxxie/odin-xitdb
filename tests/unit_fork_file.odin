@@ -296,12 +296,14 @@ test_fork_file_chained_and_mismatch_errors :: proc(t: ^testing.T) {
 
 @(test)
 test_fork_file_hardening_guards_and_live_reader :: proc(t: ^testing.T) {
-	base_path := "/tmp/xitdb_fork_hardening_base.xit"
-	link_path := "/tmp/xitdb_fork_hardening_link.xit"
-	fork_path := "/tmp/xitdb_fork_hardening_fork.xit"
-	child_path := "/tmp/xitdb_fork_hardening_child.xit"
-	empty_base := "/tmp/xitdb_fork_hardening_empty_base.xit"
-	empty_fork := "/tmp/xitdb_fork_hardening_empty_fork.xit"
+	defer free_all(context.temp_allocator)
+
+	base_path := fork_temp_path(t, "hardening_base.xit")
+	link_path := fork_temp_path(t, "hardening_link.xit")
+	fork_path := fork_temp_path(t, "hardening_fork.xit")
+	child_path := fork_temp_path(t, "hardening_child.xit")
+	empty_base := fork_temp_path(t, "hardening_empty_base.xit")
+	empty_fork := fork_temp_path(t, "hardening_empty_fork.xit")
 	for p in ([]string{base_path, link_path, fork_path, child_path, empty_base, empty_fork}) {
 		_ = os.remove(p)
 	}
@@ -344,8 +346,11 @@ test_fork_file_hardening_guards_and_live_reader :: proc(t: ^testing.T) {
 	}
 
 	// Symlink self-fork with overwrite = true must fail without destroying base.
-	testing.expect_value(t, os.symlink(base_path, link_path), nil)
-	testing.expect_value(t, xitdb.core_fork_file_create(base_path, link_path, overwrite = true), xitdb.Xitdb_Error.Target_Not_Empty)
+	// Windows runners lack unprivileged symlink creation rights; same-path guard is tested cross-platform.
+	when ODIN_OS != .Windows {
+		testing.expect_value(t, os.symlink(base_path, link_path), nil)
+		testing.expect_value(t, xitdb.core_fork_file_create(base_path, link_path, overwrite = true), xitdb.Xitdb_Error.Target_Not_Empty)
+	}
 
 	// Create fork, open long-lived read-only handle BEFORE writer commits, verify live read + lock contention.
 	testing.expect_value(t, xitdb.core_fork_file_create(base_path, fork_path), nil)
