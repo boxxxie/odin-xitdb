@@ -88,6 +88,7 @@ Core :: union {
 	Core_File,
 	Core_Buffered_File,
 	Core_Overlay,
+	Core_Fork_File,
 }
 
 @(private)
@@ -184,10 +185,31 @@ _open_and_lock_file :: proc(path: string, flags: os.File_Flags, lock := true) ->
 	return os.open(path, flags, os.Permissions_Default_File)
 }
 
+@(private, require_results)
+_core_file_open_depth :: proc(path: string, flags := os.File_Flags{.Read, .Write, .Create}, fsync := true, lock := true, depth := 0) -> (c: Core, err: Error) {
+	f := _open_and_lock_file(path, flags, lock) or_return
+	writable := _is_writable_flags(flags)
+	if !(.Trunc in flags) {
+		is_fork, peek_err := _fork_peek_magic(f)
+		if peek_err != nil {
+			_ = os.close(f)
+			return nil, peek_err
+		}
+		if is_fork {
+			ff, ff_err := _core_fork_file_open_from_handle(f, path, buffered = false, buffer_size = 0, fsync = fsync, read_only = !writable, lock = lock, depth = depth, allocator = context.allocator)
+			if ff_err != nil {
+				_ = os.close(f)
+				return nil, ff_err
+			}
+			return ff, nil
+		}
+	}
+	return Core_File{file = f, fsync = fsync, read_only = !writable}, nil
+}
+
 @(require_results)
 core_file_open :: proc(path: string, flags := os.File_Flags{.Read, .Write, .Create}, fsync := true, lock := true) -> (c: Core, err: Error) {
-	f := _open_and_lock_file(path, flags, lock) or_return
-	return Core_File{file = f, fsync = fsync, read_only = !_is_writable_flags(flags)}, nil
+	return _core_file_open_depth(path, flags, fsync, lock, depth = 0)
 }
 
 // Wraps an already-open `^os.File` with a write buffer without acquiring an OS file lock.
@@ -215,11 +237,31 @@ core_buffered_file_init :: proc(file: ^os.File, buffer_size: i64 = DEFAULT_BUFFE
 	return bf
 }
 
-@(require_results)
-core_buffered_file_open :: proc(path: string, buffer_size: i64 = DEFAULT_BUFFER_SIZE, flags := os.File_Flags{.Read, .Write, .Create}, fsync := true, allocator := context.allocator, lock := true) -> (c: Core, err: Error) {
+@(private, require_results)
+_core_buffered_file_open_depth :: proc(path: string, buffer_size: i64 = DEFAULT_BUFFER_SIZE, flags := os.File_Flags{.Read, .Write, .Create}, fsync := true, allocator := context.allocator, lock := true, depth := 0) -> (c: Core, err: Error) {
 	f := _open_and_lock_file(path, flags, lock) or_return
 	writable := _is_writable_flags(flags)
+	if !(.Trunc in flags) {
+		is_fork, peek_err := _fork_peek_magic(f)
+		if peek_err != nil {
+			_ = os.close(f)
+			return nil, peek_err
+		}
+		if is_fork {
+			ff, ff_err := _core_fork_file_open_from_handle(f, path, buffered = true, buffer_size = buffer_size, fsync = fsync, read_only = !writable, lock = lock, depth = depth, allocator = allocator)
+			if ff_err != nil {
+				_ = os.close(f)
+				return nil, ff_err
+			}
+			return ff, nil
+		}
+	}
 	return core_buffered_file_init(f, buffer_size, fsync, allocator, !writable, enable_mmap = lock && writable), nil
+}
+
+@(require_results)
+core_buffered_file_open :: proc(path: string, buffer_size: i64 = DEFAULT_BUFFER_SIZE, flags := os.File_Flags{.Read, .Write, .Create}, fsync := true, allocator := context.allocator, lock := true) -> (c: Core, err: Error) {
+	return _core_buffered_file_open_depth(path, buffer_size, flags, fsync, allocator, lock, depth = 0)
 }
 
 // Creates a copy-on-write overlay over the first `base_size` bytes of `base` (see `Core_Overlay`).
@@ -454,6 +496,8 @@ core_destroy :: proc(c: ^Core, close_file := false) -> Error {
 		}
 	case Core_Overlay:
 		_overlay_destroy(&v)
+	case Core_Fork_File:
+		_fork_file_destroy(&v, close_file) or_return
 	}
 	return nil
 }
@@ -667,6 +711,8 @@ core_length :: proc(c: ^Core) -> (length: i64, err: Error) {
 		return max(v.memory_pos + buf_size, flen), nil
 	case Core_Overlay:
 		return _overlay_length(&v), nil
+	case Core_Fork_File:
+		return _fork_file_length(&v)
 	}
 	return 0, .Invalid_Database
 }
@@ -688,6 +734,9 @@ core_seek_to :: proc(c: ^Core, pos: i64) -> Error {
 	case Core_Overlay:
 		v.pos = pos
 		return nil
+	case Core_Fork_File:
+		v.pos = pos
+		return nil
 	}
 	return .Invalid_Database
 }
@@ -701,6 +750,8 @@ core_position :: proc(c: ^Core) -> (pos: i64, err: Error) {
 	case Core_Buffered_File:
 		return v.pos, nil
 	case Core_Overlay:
+		return v.pos, nil
+	case Core_Fork_File:
 		return v.pos, nil
 	}
 	return 0, .Invalid_Database
@@ -717,6 +768,11 @@ core_flush :: proc(c: ^Core) -> Error {
 		return os.flush(v.file.file)
 	case Core_Overlay:
 		return nil
+	case Core_Fork_File:
+		if v.read_only {
+			return nil
+		}
+		return core_flush(v.delta)
 	}
 	return .Invalid_Database
 }
@@ -738,6 +794,11 @@ core_sync :: proc(c: ^Core) -> Error {
 		return os.sync(v.file.file)
 	case Core_Overlay:
 		return nil
+	case Core_Fork_File:
+		if v.read_only {
+			return nil
+		}
+		return core_sync(v.delta)
 	}
 	return .Invalid_Database
 }
@@ -832,6 +893,8 @@ core_set_length :: proc(c: ^Core, new_len: i64) -> Error {
 			v.pos = new_len
 		}
 		return nil
+	case Core_Fork_File:
+		return _fork_file_set_length(&v, new_len)
 	}
 	return .Invalid_Database
 }
@@ -895,6 +958,10 @@ core_read :: proc(c: ^Core, p: []u8) -> (read_n: int, err: Error) {
 		return n, r_err
 	case Core_Overlay:
 		n, r_err := _overlay_read_at(&v, v.pos, p)
+		v.pos += i64(n)
+		return n, r_err
+	case Core_Fork_File:
+		n, r_err := _fork_file_read_at(&v, v.pos, p)
 		v.pos += i64(n)
 		return n, r_err
 	}
@@ -996,6 +1063,8 @@ core_read_at :: proc(c: ^Core, pos: i64, p: []u8) -> (read_n: int, err: Error) {
 		return n, r_err
 	case Core_Overlay:
 		return _overlay_read_at(&v, pos, p)
+	case Core_Fork_File:
+		return _fork_file_read_at(&v, pos, p)
 	}
 	return 0, .Invalid_Database
 }
@@ -1246,6 +1315,10 @@ core_write_all :: proc(c: ^Core, p: []u8) -> Error {
 		_overlay_write_at(&v, v.pos, p) or_return
 		v.pos += i64(len(p))
 		return nil
+	case Core_Fork_File:
+		_fork_file_write_at(&v, v.pos, p) or_return
+		v.pos += i64(len(p))
+		return nil
 	}
 	return .Invalid_Database
 }
@@ -1275,6 +1348,8 @@ core_slice_at :: #force_inline proc(c: ^Core, pos: i64, n: int) -> (slice: []u8,
 		}
 	case Core_Overlay:
 		return _overlay_slice_at(&v, pos, n)
+	case Core_Fork_File:
+		return _fork_file_slice_at(&v, pos, n)
 	}
 	return nil, false, nil
 }

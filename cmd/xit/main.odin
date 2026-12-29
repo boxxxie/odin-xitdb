@@ -43,6 +43,21 @@ main :: proc() {
 		}
 		run_subcommand(cmd, args[1], args[2:])
 
+	case "fork":
+		if len(args) < 3 {
+			fmt.eprintln("Usage: xit fork <base.xit> <fork.xit>")
+			os.exit(1)
+		}
+		if err := xitdb.core_fork_file_create(args[1], args[2]); err != nil {
+			fmt.eprintf("Failed to fork %s -> %s: %v\n", args[1], args[2], err)
+			os.exit(1)
+		}
+		if fi, stat_err := os.stat(args[2], context.temp_allocator); stat_err == nil {
+			fmt.printf("Forked %s -> %s (%d bytes)\n", args[1], args[2], fi.size)
+		} else {
+			fmt.printf("Forked %s -> %s\n", args[1], args[2])
+		}
+
 	case "repl":
 		if len(args) < 2 {
 			fmt.eprintln("Usage: xit repl <db.xit>")

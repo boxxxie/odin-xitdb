@@ -115,6 +115,8 @@ Xitdb_Error :: enum {
 	Unexpected_Writer_Position,
 	Write_Failed,
 	File_Locked,
+	Fork_Base_Mismatch,
+	Fork_Depth_Exceeded,
 	Unexpected_EOF,
 	Unreachable,
 }

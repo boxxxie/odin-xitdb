@@ -197,6 +197,21 @@ database_init :: proc(core: ^Core, hasher := Hasher{}) -> (db: Database, err: Er
 		if bf.mmap_enabled {
 			_buffered_mmap_refresh(&bf)
 		}
+	case Core_Fork_File:
+		if bf.delta != nil {
+			#partial switch &dbf in bf.delta {
+			case Core_Buffered_File:
+				clear(&dbf.memory.buf)
+				dbf.memory_pos = 0
+				dbf.pos = 0
+				dbf.file_len = nil
+				if dbf.mmap_enabled {
+					_buffered_mmap_refresh(&dbf)
+				}
+			}
+			_fork_file_refresh_prefix(&bf) or_return
+		}
+		bf.pos = 0
 	}
 
 	db.core = core
