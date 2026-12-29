@@ -227,20 +227,30 @@ test_fork_file_chained_and_mismatch_errors :: proc(t: ^testing.T) {
 		testing.expect_value(t, xitdb.core_sync(&c), nil)
 	}
 
-	// Chain depth 0..FORK_MAX_DEPTH works (depth counts intermediate forks opened);
-	// depth > FORK_MAX_DEPTH fails on open with Fork_Depth_Exceeded.
+	// Chains up to FORK_MAX_DEPTH forks (indices 0..FORK_MAX_DEPTH-1) can be created and opened;
+	// creating a (FORK_MAX_DEPTH + 1)-deep chain fails immediately with Fork_Depth_Exceeded.
 	prev := base_path
 	for i in 0 ..< len(chain_paths) {
 		err := xitdb.core_fork_file_create(prev, chain_paths[i])
-		if i <= xitdb.FORK_MAX_DEPTH {
+		if i < xitdb.FORK_MAX_DEPTH {
 			testing.expect_value(t, err, nil)
 		} else {
 			testing.expect_value(t, err, xitdb.Xitdb_Error.Fork_Depth_Exceeded)
+			break
 		}
 		prev = chain_paths[i]
 	}
 
-	// Read from deepest valid fork.
+	// Read from deepest valid fork, and verify intermediate writes stay isolated across the chain.
+	{
+		c, oerr := xitdb.core_buffered_file_open(chain_paths[1], 4096, {.Read, .Write}, false)
+		testing.expect_value(t, oerr, nil)
+		defer _ = xitdb.core_destroy(&c, close_file = true)
+		db, derr := xitdb.database_init(&c, xitdb.sha1_hasher())
+		testing.expect_value(t, derr, nil)
+		testing.expect_value(t, write_kv(&db, "k", "chain-1"), nil)
+		testing.expect_value(t, xitdb.core_sync(&c), nil)
+	}
 	{
 		c, oerr := xitdb.core_file_open(chain_paths[xitdb.FORK_MAX_DEPTH - 1], {.Read}, false)
 		testing.expect_value(t, oerr, nil)
@@ -249,6 +259,19 @@ test_fork_file_chained_and_mismatch_errors :: proc(t: ^testing.T) {
 		testing.expect_value(t, derr, nil)
 		v, ok := read_kv_at(&db, 0, "k")
 		testing.expect(t, ok, "deepest valid chained fork should read base")
+		testing.expect_value(t, v, "base-v0")
+	}
+
+	// Self-fork with overwrite = true must fail and leave base intact.
+	testing.expect_value(t, xitdb.core_fork_file_create(base_path, base_path, overwrite = true), xitdb.Xitdb_Error.Target_Not_Empty)
+	{
+		c, oerr := xitdb.core_file_open(base_path, {.Read}, false)
+		testing.expect_value(t, oerr, nil)
+		defer _ = xitdb.core_destroy(&c, close_file = true)
+		db, derr := xitdb.database_init(&c, xitdb.sha1_hasher())
+		testing.expect_value(t, derr, nil)
+		v, ok := read_kv_at(&db, 0, "k")
+		testing.expect(t, ok, "base must remain intact after rejected self-fork")
 		testing.expect_value(t, v, "base-v0")
 	}
 
@@ -269,4 +292,108 @@ test_fork_file_chained_and_mismatch_errors :: proc(t: ^testing.T) {
 	_ = os.remove(base_path)
 	_, miss_err := xitdb.core_file_open(chain_paths[0], {.Read}, false)
 	testing.expect(t, miss_err != nil, "missing parent must fail open")
+}
+
+@(test)
+test_fork_file_hardening_guards_and_live_reader :: proc(t: ^testing.T) {
+	base_path := "/tmp/xitdb_fork_hardening_base.xit"
+	link_path := "/tmp/xitdb_fork_hardening_link.xit"
+	fork_path := "/tmp/xitdb_fork_hardening_fork.xit"
+	child_path := "/tmp/xitdb_fork_hardening_child.xit"
+	empty_base := "/tmp/xitdb_fork_hardening_empty_base.xit"
+	empty_fork := "/tmp/xitdb_fork_hardening_empty_fork.xit"
+	for p in ([]string{base_path, link_path, fork_path, child_path, empty_base, empty_fork}) {
+		_ = os.remove(p)
+	}
+	defer for p in ([]string{base_path, link_path, fork_path, child_path, empty_base, empty_fork}) {
+		_ = os.remove(p)
+	}
+
+	// Empty freshly-initialized DB fork (base_size < FORK_PREFIX_MAX_LEN).
+	{
+		c, oerr := xitdb.core_buffered_file_open(empty_base, 4096, {.Read, .Write, .Create, .Trunc}, false)
+		testing.expect_value(t, oerr, nil)
+		defer _ = xitdb.core_destroy(&c, close_file = true)
+		_, derr := xitdb.database_init(&c, xitdb.sha1_hasher())
+		testing.expect_value(t, derr, nil)
+		testing.expect_value(t, xitdb.core_sync(&c), nil)
+	}
+	testing.expect_value(t, xitdb.core_fork_file_create(empty_base, empty_fork), nil)
+	{
+		c, oerr := xitdb.core_buffered_file_open(empty_fork, 4096, {.Read, .Write}, false)
+		testing.expect_value(t, oerr, nil)
+		defer _ = xitdb.core_destroy(&c, close_file = true)
+		db, derr := xitdb.database_init(&c, xitdb.sha1_hasher())
+		testing.expect_value(t, derr, nil)
+		testing.expect_value(t, write_kv(&db, "k", "from-empty"), nil)
+		testing.expect_value(t, xitdb.core_sync(&c), nil)
+		v, ok := read_kv_at(&db, 0, "k")
+		testing.expect(t, ok, "empty DB fork should accept writes")
+		testing.expect_value(t, v, "from-empty")
+	}
+
+	// Seed base DB.
+	{
+		c, oerr := xitdb.core_buffered_file_open(base_path, 4096, {.Read, .Write, .Create, .Trunc}, false)
+		testing.expect_value(t, oerr, nil)
+		defer _ = xitdb.core_destroy(&c, close_file = true)
+		db, derr := xitdb.database_init(&c, xitdb.sha1_hasher())
+		testing.expect_value(t, derr, nil)
+		testing.expect_value(t, write_kv(&db, "k", "v0"), nil)
+		testing.expect_value(t, xitdb.core_sync(&c), nil)
+	}
+
+	// Symlink self-fork with overwrite = true must fail without destroying base.
+	testing.expect_value(t, os.symlink(base_path, link_path), nil)
+	testing.expect_value(t, xitdb.core_fork_file_create(base_path, link_path, overwrite = true), xitdb.Xitdb_Error.Target_Not_Empty)
+
+	// Create fork, open long-lived read-only handle BEFORE writer commits, verify live read + lock contention.
+	testing.expect_value(t, xitdb.core_fork_file_create(base_path, fork_path), nil)
+	ro_c, ro_err := xitdb.core_file_open(fork_path, {.Read}, false)
+	testing.expect_value(t, ro_err, nil)
+	defer _ = xitdb.core_destroy(&ro_c, close_file = true)
+	ro_db, ro_derr := xitdb.database_init(&ro_c, xitdb.sha1_hasher())
+	testing.expect_value(t, ro_derr, nil)
+
+	rw_c, rw_err := xitdb.core_buffered_file_open(fork_path, 4096, {.Read, .Write}, false)
+	testing.expect_value(t, rw_err, nil)
+	rw_db, rw_derr := xitdb.database_init(&rw_c, xitdb.sha1_hasher())
+	testing.expect_value(t, rw_derr, nil)
+
+	// Second concurrent writer on the same fork returns File_Locked.
+	_, lock_err := xitdb.core_buffered_file_open(fork_path, 4096, {.Read, .Write}, false)
+	testing.expect_value(t, lock_err, xitdb.Xitdb_Error.File_Locked)
+
+	// Negative pos and cross-boundary writes must fail without corrupting logical_prefix.
+	prefix_before := rw_c.(xitdb.Core_Fork_File).logical_prefix
+	neg_buf := [4]u8{1, 2, 3, 4}
+	(&rw_c.(xitdb.Core_Fork_File)).pos = -4
+	testing.expect_value(t, xitdb.core_write_all(&rw_c, neg_buf[:]), xitdb.Xitdb_Error.Expected_Unsigned_Long)
+	cross_buf := [16]u8{9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9}
+	testing.expect_value(t, xitdb.core_seek_to(&rw_c, 56), nil)
+	testing.expect_value(t, xitdb.core_write_all(&rw_c, cross_buf[:]), xitdb.Xitdb_Error.Write_Not_Allowed)
+	testing.expect_value(t, rw_c.(xitdb.Core_Fork_File).logical_prefix, prefix_before)
+
+	testing.expect_value(t, write_kv(&rw_db, "k", "v1-fork"), nil)
+	testing.expect_value(t, xitdb.core_sync(&rw_c), nil)
+	testing.expect_value(t, xitdb.core_destroy(&rw_c, close_file = true), nil)
+
+	v_live, ok_live := read_kv_at(&ro_db, 1, "k")
+	testing.expect(t, ok_live, "long-lived read-only handle should observe new commit on fork")
+	testing.expect_value(t, v_live, "v1-fork")
+
+	// Diverged parent fork with the same file_id is caught by Root_Trailer check at child base_size.
+	testing.expect_value(t, xitdb.core_fork_file_create(fork_path, child_path), nil)
+	testing.expect_value(t, xitdb.core_fork_file_create(base_path, fork_path, overwrite = true), nil)
+	{
+		c, oerr := xitdb.core_buffered_file_open(fork_path, 4096, {.Read, .Write}, false)
+		testing.expect_value(t, oerr, nil)
+		defer _ = xitdb.core_destroy(&c, close_file = true)
+		db, derr := xitdb.database_init(&c, xitdb.sha1_hasher())
+		testing.expect_value(t, derr, nil)
+		testing.expect_value(t, write_kv(&db, "k", "diverged-payload-longer-than-before"), nil)
+		testing.expect_value(t, xitdb.core_sync(&c), nil)
+	}
+	_, div_err := xitdb.core_file_open(child_path, {.Read}, false)
+	testing.expect_value(t, div_err, xitdb.Xitdb_Error.Fork_Base_Mismatch)
 }

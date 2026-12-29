@@ -186,7 +186,7 @@ _open_and_lock_file :: proc(path: string, flags: os.File_Flags, lock := true) ->
 }
 
 @(private, require_results)
-_core_file_open_depth :: proc(path: string, flags := os.File_Flags{.Read, .Write, .Create}, fsync := true, lock := true, depth := 0) -> (c: Core, err: Error) {
+_core_file_open_depth :: proc(path: string, flags := os.File_Flags{.Read, .Write, .Create}, fsync := true, lock := true, depth := 0, allocator := context.allocator) -> (c: Core, err: Error) {
 	f := _open_and_lock_file(path, flags, lock) or_return
 	writable := _is_writable_flags(flags)
 	if !(.Trunc in flags) {
@@ -196,7 +196,7 @@ _core_file_open_depth :: proc(path: string, flags := os.File_Flags{.Read, .Write
 			return nil, peek_err
 		}
 		if is_fork {
-			ff, ff_err := _core_fork_file_open_from_handle(f, path, buffered = false, buffer_size = 0, fsync = fsync, read_only = !writable, lock = lock, depth = depth, allocator = context.allocator)
+			ff, ff_err := _core_fork_file_open_from_handle(f, path, buffered = false, buffer_size = 0, fsync = fsync, read_only = !writable, lock = lock, depth = depth, allocator = allocator)
 			if ff_err != nil {
 				_ = os.close(f)
 				return nil, ff_err

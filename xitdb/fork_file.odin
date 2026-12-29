@@ -30,6 +30,11 @@ Fork_File_Info :: struct {
 // Core_Fork_File is a persistent, zero-copy copy-on-write file backed by an
 // immutable read-only parent `.xit` (or chained `.xif`) file frozen at `base_size`.
 //
+// Invariant (SIGBUS safety): parent files are opened unlocked with a read-only
+// `mmap` covering `[0, base_size)`. External processes/handles must never truncate
+// or rewrite an active parent inode in place (only append-only commits or atomic
+// temp+rename replacement to a new inode are safe).
+//
 // On-disk `"xif"` v1 header layout:
 //   0..3        magic = {'x', 'i', 'f'}
 //   3           fork_version = 1
@@ -170,6 +175,9 @@ _fork_read_header_from_file :: proc(f: ^os.File, allocator: runtime.Allocator) -
 	copy(hdr_fixed[:], prefix[:HEADER_LENGTH])
 	var_hdr := header_from_bytes(hdr_fixed)
 	header_validate(var_hdr) or_return
+	if prefix_len < database_file_size_start(var_hdr.version) + 8 {
+		return {}, {}, Xitdb_Error.Invalid_Database
+	}
 	if var_hdr.file_id != base_file_id {
 		return {}, {}, Xitdb_Error.Fork_Base_Mismatch
 	}
@@ -216,6 +224,8 @@ core_fork_file_info :: proc(path: string, allocator := context.allocator) -> (in
 
 // Creates a persistent zero-copy `"xif"` fork file at `fork_path` referencing the committed
 // snapshot of `base_path`. The parent file is opened strictly read-only without locking.
+//
+// Callers must ensure active parent inodes are never truncated in place while forks are open.
 core_fork_file_create :: proc(
 	base_path: string,
 	fork_path: string,
@@ -226,11 +236,32 @@ core_fork_file_create :: proc(
 	if len(base_path) == 0 || len(fork_path) == 0 {
 		return Xitdb_Error.Invalid_Database
 	}
+
+	abs_base := _fork_abs_path(base_path, allocator) or_return
+	defer delete(abs_base, allocator)
+
+	abs_fork := _fork_abs_path(fork_path, allocator) or_return
+	defer delete(abs_fork, allocator)
+
+	if abs_base == abs_fork {
+		return Xitdb_Error.Target_Not_Empty
+	}
+	if bfi, b_err := os.stat(abs_base, allocator); b_err == nil {
+		defer os.file_info_delete(bfi, allocator)
+		if ffi, f_err := os.stat(abs_fork, allocator); f_err == nil {
+			defer os.file_info_delete(ffi, allocator)
+			if os.same_file(bfi, ffi) {
+				return Xitdb_Error.Target_Not_Empty
+			}
+		}
+	}
+
 	if !overwrite && os.exists(fork_path) {
 		return Xitdb_Error.Target_Not_Empty
 	}
 
-	base_core := _core_file_open_depth(base_path, {.Read}, fsync = false, lock = false, depth = 0) or_return
+	// The new fork sits at depth 0 on open, so its parent opens at depth 1.
+	base_core := _core_file_open_depth(base_path, {.Read}, fsync = false, lock = false, depth = 1, allocator = allocator) or_return
 	defer _ = core_destroy(&base_core, close_file = true)
 
 	probe_db := Database{core = &base_core}
@@ -238,26 +269,20 @@ core_fork_file_create :: proc(
 	probe_db.header = hdr
 	root_hdr := database_read_root_header(&probe_db) or_return
 	base_size := root_hdr.file_size
-	if base_size < 32 {
+	fs_off := int(database_file_size_start(hdr.version))
+	if base_size < i64(fs_off + 8) {
 		return Xitdb_Error.Invalid_Database
 	}
 
 	prefix_len := min(FORK_PREFIX_MAX_LEN, base_size)
 	prefix: [FORK_PREFIX_MAX_LEN]u8
 	core_read_exact_at(&base_core, 0, prefix[:int(prefix_len)]) or_return
-
 	// Stamp exact committed base_size into the fork's mutable root header copy.
-	fs_off := int(database_file_size_start(hdr.version))
-	if fs_off + 8 > int(prefix_len) {
+	endian.unchecked_put_u64be(prefix[fs_off : fs_off + 8], u64(base_size))
+	// Re-validate header + trailer consistency against the snapshot read.
+	if _, tr_err := database_read_root_trailer(&probe_db, base_size); tr_err != nil {
 		return Xitdb_Error.Invalid_Database
 	}
-	endian.unchecked_put_u64be(prefix[fs_off : fs_off + 8], u64(base_size))
-
-	abs_base := _fork_abs_path(base_path, allocator) or_return
-	defer delete(abs_base, allocator)
-
-	abs_fork := _fork_abs_path(fork_path, allocator) or_return
-	defer delete(abs_fork, allocator)
 
 	stored_path := abs_base
 	rel_buf := ""
@@ -294,10 +319,14 @@ core_fork_file_create :: proc(
 	copy(hdr_buf[FORK_PREFIX_OFFSET : FORK_PREFIX_OFFSET + FORK_PREFIX_MAX_LEN], prefix[:])
 	copy(hdr_buf[FORK_PATH_OFFSET : FORK_PATH_OFFSET + i64(len(stored_path))], stored_path)
 
-	// Write atomically via temp sibling + sync + rename so readers never observe a half-written header.
-	tmp_path := strings.concatenate({fork_path, ".tmp."}, context.temp_allocator)
-	rand_hex := _fork_random_hex(context.temp_allocator)
-	tmp_full := strings.concatenate({tmp_path, rand_hex}, context.temp_allocator)
+	// Write atomically via temp sibling + sync + publish so readers never observe a half-written header.
+	rand_hex := _fork_random_hex(allocator)
+	defer delete(rand_hex, allocator)
+	tmp_full, tmp_err := strings.concatenate({fork_path, ".tmp.", rand_hex}, allocator)
+	if tmp_err != nil {
+		return Xitdb_Error.Write_Failed
+	}
+	defer delete(tmp_full, allocator)
 
 	tmp_f, tf_err := os.open(tmp_full, {.Read, .Write, .Create, .Trunc}, os.Permissions_Default_File)
 	if tf_err != nil {
@@ -305,7 +334,9 @@ core_fork_file_create :: proc(
 	}
 	write_ok := false
 	defer if !write_ok {
-		_ = os.close(tmp_f)
+		if tmp_f != nil {
+			_ = os.close(tmp_f)
+		}
 		_ = os.remove(tmp_full)
 	}
 
@@ -321,18 +352,41 @@ core_fork_file_create :: proc(
 		written += wn
 	}
 	os.sync(tmp_f) or_return
-	os.close(tmp_f) or_return
+	close_err := os.close(tmp_f)
+	tmp_f = nil
+	if close_err != nil {
+		return close_err
+	}
 	write_ok = true
 
-	if !overwrite && os.exists(fork_path) {
+	if pub_err := _fork_publish_file(tmp_full, fork_path, overwrite); pub_err != nil {
 		_ = os.remove(tmp_full)
-		return Xitdb_Error.Target_Not_Empty
-	}
-	if ren_err := os.rename(tmp_full, fork_path); ren_err != nil {
-		_ = os.remove(tmp_full)
-		return ren_err
+		return pub_err
 	}
 	return nil
+}
+
+@(private)
+_fork_publish_file :: proc(tmp_full: string, fork_path: string, overwrite: bool) -> Error {
+	if overwrite {
+		return os.rename(tmp_full, fork_path)
+	}
+	when ODIN_OS != .Windows {
+		// Atomic no-clobber publish: hard link fails with .Exist if fork_path was created concurrently.
+		if link_err := os.link(tmp_full, fork_path); link_err != nil {
+			if link_err == os.General_Error.Exist {
+				return Xitdb_Error.Target_Not_Empty
+			}
+			return link_err
+		}
+		_ = os.remove(tmp_full)
+		return nil
+	} else {
+		if os.exists(fork_path) {
+			return Xitdb_Error.Target_Not_Empty
+		}
+		return os.rename(tmp_full, fork_path)
+	}
 }
 
 @(private)
@@ -371,7 +425,7 @@ _core_fork_file_open_from_handle :: proc(
 	resolved_base := _fork_resolve_base_path(fork_path, info.base_path, allocator) or_return
 	defer delete(resolved_base, allocator)
 
-	base_core := _core_file_open_depth(resolved_base, {.Read}, fsync = false, lock = false, depth = depth + 1) or_return
+	base_core := _core_file_open_depth(resolved_base, {.Read}, fsync = false, lock = false, depth = depth + 1, allocator = allocator) or_return
 	base_ok := false
 	defer if !base_ok {
 		_ = core_destroy(&base_core, close_file = true)
@@ -387,6 +441,10 @@ _core_fork_file_open_from_handle :: proc(
 	base_hdr := header_from_bytes(base_hdr_bytes)
 	header_validate(base_hdr) or_return
 	if base_hdr.file_id != info.base_file_id {
+		return nil, Xitdb_Error.Fork_Base_Mismatch
+	}
+	probe_base := Database{core = &base_core, header = base_hdr}
+	if _, tr_err := database_read_root_trailer(&probe_base, info.base_size); tr_err != nil {
 		return nil, Xitdb_Error.Fork_Base_Mismatch
 	}
 
@@ -489,13 +547,10 @@ _fork_file_read_at :: proc(ff: ^Core_Fork_File, pos: i64, p: []u8) -> (read_n: i
 	if pos < 0 {
 		return 0, Xitdb_Error.Expected_Unsigned_Long
 	}
-	length := _fork_file_length(ff) or_return
-	if pos >= length {
-		return 0, io.Error.EOF
-	}
+	length: i64 = -1
 	total := 0
 	cur := pos
-	for total < len(p) && cur < length {
+	for total < len(p) {
 		if cur < ff.prefix_len {
 			chunk := int(min(i64(len(p) - total), ff.prefix_len - cur))
 			if ff.read_only {
@@ -516,6 +571,15 @@ _fork_file_read_at :: proc(ff: ^Core_Fork_File, pos: i64, p: []u8) -> (read_n: i
 			total += chunk
 			cur += i64(chunk)
 		} else {
+			if length < 0 {
+				length = _fork_file_length(ff) or_return
+			}
+			if cur >= length {
+				if total == 0 {
+					return 0, io.Error.EOF
+				}
+				break
+			}
 			phys := ff.tail_offset + (cur - ff.base_size)
 			chunk := int(min(i64(len(p) - total), length - cur))
 			n, r_err := core_read_at(ff.delta, phys, p[total : total + chunk])
@@ -542,6 +606,22 @@ _fork_file_read_at :: proc(ff: ^Core_Fork_File, pos: i64, p: []u8) -> (read_n: i
 _fork_file_write_at :: proc(ff: ^Core_Fork_File, pos: i64, p: []u8) -> Error {
 	if ff.read_only {
 		return Xitdb_Error.Write_Not_Allowed
+	}
+	if pos < 0 {
+		return Xitdb_Error.Expected_Unsigned_Long
+	}
+	if len(p) == 0 {
+		return nil
+	}
+	if pos > max(i64) - i64(len(p)) {
+		return Xitdb_Error.Invalid_Offset
+	}
+	end := pos + i64(len(p))
+	if ff.prefix_len < ff.base_size && pos < ff.base_size && end > ff.prefix_len {
+		return Xitdb_Error.Write_Not_Allowed
+	}
+	if end > ff.base_size && (end - ff.base_size) > max(i64) - ff.tail_offset {
+		return Xitdb_Error.Invalid_Offset
 	}
 	total := 0
 	cur := pos
@@ -572,6 +652,9 @@ _fork_file_set_length :: proc(ff: ^Core_Fork_File, new_len: i64) -> Error {
 	}
 	if new_len < ff.base_size {
 		return Xitdb_Error.Write_Not_Allowed
+	}
+	if (new_len - ff.base_size) > max(i64) - ff.tail_offset {
+		return Xitdb_Error.Invalid_Offset
 	}
 	phys_len := ff.tail_offset + (new_len - ff.base_size)
 	core_set_length(ff.delta, phys_len) or_return
@@ -608,6 +691,9 @@ _fork_file_slice_at :: proc(ff: ^Core_Fork_File, pos: i64, n: int) -> (slice: []
 		return core_slice_at(ff.base, pos, n)
 	}
 	if pos >= ff.base_size {
+		if (pos - ff.base_size) > max(i64) - ff.tail_offset {
+			return nil, true, Xitdb_Error.Unexpected_EOF
+		}
 		phys := ff.tail_offset + (pos - ff.base_size)
 		return core_slice_at(ff.delta, phys, n)
 	}

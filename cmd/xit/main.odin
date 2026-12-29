@@ -44,7 +44,7 @@ main :: proc() {
 		run_subcommand(cmd, args[1], args[2:])
 
 	case "fork":
-		if len(args) < 3 {
+		if len(args) != 3 {
 			fmt.eprintln("Usage: xit fork <base.xit> <fork.xit>")
 			os.exit(1)
 		}
